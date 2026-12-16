@@ -8,6 +8,7 @@ from dotenv import load_dotenv
 ROOT = Path(__file__).resolve().parent.parent
 RECIPES_PATH = ROOT / "config" / "recipes.yaml"
 DATA_DIR = ROOT / "data"
+IMAGES_DIR = DATA_DIR / "images"  # 카메라가 올린 학습용 사진 (날짜별 폴더)
 WEB_DIR = ROOT / "web"
 
 load_dotenv(ROOT / ".env")
@@ -22,6 +23,8 @@ TOPIC_SETPOINT = "petwash/control/setpoint"
 TOPIC_STATUS = "petwash/device/status"
 TOPIC_BATCH = "petwash/control/batch"  # 서버→장치: 배치 시작/종료 알림 (추가 토픽)
 TOPIC_SIM = "petwash/control/sim"      # 서버→시뮬레이터: 시연용 배속 (추가 토픽, 실제 장치는 무시)
+
+MAX_IMAGE_BYTES = 10 * 1024 * 1024  # 카메라 사진 1장 최대 크기 (1920x1080 JPEG는 보통 0.3~0.6MB)
 
 HEARTBEAT_TIMEOUT_S = 15  # 이 시간 이상 하트비트가 없으면 "장치 연결 끊김"
 SENSOR_INTERVAL_S = 2     # 장치가 센서 값을 보내는 간격, 장치 시간 기준 (가동 시간 계산에 사용)

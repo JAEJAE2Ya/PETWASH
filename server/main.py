@@ -5,6 +5,7 @@
 import asyncio
 import csv
 import io
+import json
 import logging
 import threading
 import time
@@ -12,10 +13,10 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Literal
 
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
-from fastapi.responses import Response
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 from . import config, db
 from .influx import InfluxStore
@@ -82,6 +83,8 @@ def on_mqtt_message(topic: str, payload: dict):
         track_decay(payload)
         update_recommendation()
     elif topic == config.TOPIC_CAMERA:
+        if not record_bottle(payload):
+            return  # 같은 병의 판정이 두 번 도착 (QoS 1 재전송) → 한 번만 집계
         influx.write_camera(payload)
         count_camera_result(payload)
     elif topic == config.TOPIC_STATUS:
@@ -133,6 +136,36 @@ def set_current_batch(b: dict | None):
     if b is None:
         decay_tracker.reset()
     update_recommendation()
+
+
+def _num(value, cast=float):
+    """선택 항목 숫자 변환 (없거나 잘못된 값이면 None)"""
+    try:
+        return None if value is None else cast(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def record_bottle(msg: dict) -> bool:
+    """실제 카메라 판정(bottle_id 있음)을 SQLite bottles 표에 기록한다.
+    이미 받은 bottle_id면 False를 돌려준다. 시뮬레이터 판정(bottle_id 없음)은 기록 없이 True."""
+    bottle_id = msg.get("bottle_id")
+    if not bottle_id:
+        return True
+    return db.insert_bottle({
+        "bottle_id": str(bottle_id),
+        "ts": msg.get("ts") or now_iso(),
+        "batch_id": msg.get("batch_id"),
+        "label": "contaminated" if msg.get("label") == "contaminated" else "clean",
+        "confidence": float(msg["confidence"]),
+        "clean_score": _num(msg.get("clean_score")),
+        "contaminated_score": _num(msg.get("contaminated_score")),
+        "frames": _num(msg.get("frames"), int),
+        "flips": _num(msg.get("flips"), int),
+        "minority_pct": _num(msg.get("minority_pct")),
+        "confused": msg.get("confused") or None,
+        "model": msg.get("model"),
+    })
 
 
 def count_camera_result(msg: dict):
@@ -512,6 +545,90 @@ def get_history_csv():
     filename = f"petwash_history_{datetime.now().strftime('%Y%m%d_%H%M')}.csv"
     return Response(buf.getvalue().encode("utf-8-sig"), media_type="text/csv",
                     headers={"Content-Disposition": f'attachment; filename="{filename}"'})
+
+
+# ---------------- 카메라 병 판정·학습용 사진 ----------------
+
+IMAGE_REASONS = Literal["주기", "신뢰도 낮음", "판정 바뀜", "신뢰도 낮음+판정 바뀜"]
+
+
+class Detection(BaseModel):
+    """사진 속 박스 1개 (카메라 프로그램의 모델 판정)"""
+    bottle_id: str | None = None
+    label: Literal["contaminated", "clean"]
+    score: float
+    clean_score: float | None = None
+    contaminated_score: float | None = None
+    box: list[float] = Field(min_length=4, max_length=4)  # x1, y1, x2, y2 (픽셀)
+
+
+class ImageMeta(BaseModel):
+    image_id: str = Field(pattern=r"^[A-Za-z0-9_-]{1,80}$")  # 파일 이름으로 쓰므로 영문·숫자·_·- 만
+    ts: datetime
+    batch_id: str | None = None
+    reason: IMAGE_REASONS
+    bottle_id: str | None = None
+    width: int | None = None
+    height: int | None = None
+    model: str | None = None
+    detections: list[Detection] = []
+
+
+@app.post("/api/images")
+def upload_image(file: UploadFile = File(...), meta: str = Form(...)):
+    """카메라 프로그램이 학습용 사진을 올린다.
+    사진은 data/images/날짜/<image_id>.jpg 로 저장하고, 찾는 데 필요한 정보는 SQLite images 표에 기록한다.
+    같은 image_id를 다시 올리면 (재전송) 저장하지 않고 성공으로 응답한다."""
+    try:
+        m = ImageMeta.model_validate_json(meta)
+    except ValidationError as e:
+        raise HTTPException(status_code=422, detail=[f"{'.'.join(map(str, err['loc']))}: {err['msg']}"
+                                                     for err in e.errors()])
+    data = file.file.read(config.MAX_IMAGE_BYTES + 1)
+    if len(data) > config.MAX_IMAGE_BYTES:
+        raise HTTPException(status_code=413, detail=["사진이 너무 큽니다"])
+    if not data.startswith(b"\xff\xd8"):
+        raise HTTPException(status_code=400, detail=["JPEG 사진만 받습니다"])
+    if db.get_image(m.image_id):
+        return {"ok": True, "image_id": m.image_id, "duplicate": True}
+
+    ts = m.ts if m.ts.tzinfo else m.ts.replace(tzinfo=timezone.utc)
+    rel = f"images/{ts.astimezone():%Y%m%d}/{m.image_id}.jpg"
+    path = config.DATA_DIR / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".part")
+    tmp.write_bytes(data)
+    tmp.replace(path)  # 다 쓴 뒤에 이름을 바꿔서, 쓰다 만 파일이 남지 않게
+    db.insert_image({
+        "image_id": m.image_id, "ts": ts.isoformat(), "batch_id": m.batch_id, "reason": m.reason,
+        "bottle_id": m.bottle_id, "path": rel, "width": m.width, "height": m.height, "model": m.model,
+        "detections": json.dumps([d.model_dump() for d in m.detections], ensure_ascii=False),
+        "received_at": now_iso(),
+    })
+    return {"ok": True, "image_id": m.image_id, "path": rel}
+
+
+@app.get("/api/images")
+def get_images(limit: int = 50, batch_id: str | None = None, reason: str | None = None):
+    """학습용 사진 정보 (최근 순). reason으로 저장 이유별로 골라 볼 수 있다"""
+    rows = db.list_images(max(1, min(limit, 1000)), batch_id, reason)
+    for r in rows:
+        r["detections"] = json.loads(r["detections"] or "[]")
+    return rows
+
+
+@app.get("/api/images/{image_id}/file")
+def get_image_file(image_id: str):
+    r = db.get_image(image_id)
+    if r is None or not (config.DATA_DIR / r["path"]).exists():
+        raise HTTPException(status_code=404, detail=["사진을 찾을 수 없습니다"])
+    return FileResponse(config.DATA_DIR / r["path"], media_type="image/jpeg")
+
+
+@app.get("/api/bottles")
+def get_bottles(limit: int = 50, batch_id: str | None = None):
+    """실제 카메라의 병 판정 기록 (최근 순)"""
+    return db.list_bottles(max(1, min(limit, 1000)), batch_id)
 
 
 # ---------------- 설정 (레시피·임계값) ----------------

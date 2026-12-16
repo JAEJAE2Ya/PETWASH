@@ -1,4 +1,4 @@
-"""SQLite 저장소 (배치, 목표값 전송 이력, 추천·승인 이력, 배치 요약)"""
+"""SQLite 저장소 (배치, 목표값 전송 이력, 추천·승인 이력, 배치 요약, 카메라 병 판정, 학습용 사진 정보)"""
 import sqlite3
 
 from .config import DATA_DIR
@@ -64,7 +64,44 @@ CREATE TABLE IF NOT EXISTS batch_summaries (  -- 배치 종료 시 저장하는 
     applied_wash_time_min REAL,
     setpoint_count INTEGER            -- 이 배치에서 적용된 목표값 개수
 );
+
+CREATE TABLE IF NOT EXISTS bottles (      -- 실제 카메라가 판정한 병 1개 = 1행 (bottle_id가 있는 판정만, 시뮬레이터 판정은 없음)
+    bottle_id TEXT PRIMARY KEY,       -- 예: P20261215-093012-00001 (카메라 프로그램 시작 시각 + 일련번호)
+    ts TEXT NOT NULL,                 -- 판정 시각 (병이 판정선을 지난 시각)
+    batch_id TEXT,                    -- 판정 당시 진행 중이던 배치 (없으면 NULL)
+    label TEXT NOT NULL,              -- contaminated / clean
+    confidence REAL NOT NULL,         -- 최종 판정 점수 (프레임 평균, 0~1)
+    clean_score REAL,                 -- clean 점수의 프레임 평균
+    contaminated_score REAL,          -- contaminated 점수의 프레임 평균
+    frames INTEGER,                   -- 판정에 쓴 프레임 수
+    flips INTEGER,                    -- 프레임별 판정이 clean↔contaminated 로 바뀐 횟수
+    minority_pct REAL,                -- 적은 쪽 판정이 나온 프레임 비율(%)
+    confused TEXT,                    -- 헷갈린 이유 (신뢰도 낮음 / 판정 바뀜 / 신뢰도 낮음+판정 바뀜), 아니면 NULL
+    model TEXT                        -- 판정한 모델 파일 이름
+);
+CREATE INDEX IF NOT EXISTS idx_bottles_batch ON bottles(batch_id);
+
+CREATE TABLE IF NOT EXISTS images (       -- 학습용 사진: 파일은 data/images/날짜/ 에 두고 여기에는 찾는 데 필요한 정보만 기록
+    image_id TEXT PRIMARY KEY,
+    ts TEXT NOT NULL,                 -- 촬영 시각
+    batch_id TEXT,                    -- 촬영 당시 진행 중이던 배치 (없으면 NULL)
+    reason TEXT NOT NULL,             -- 저장 이유: 주기 / 신뢰도 낮음 / 판정 바뀜 / 신뢰도 낮음+판정 바뀜
+    bottle_id TEXT,                   -- 헷갈린 병 때문에 저장한 사진이면 그 병 (주기 사진은 NULL)
+    path TEXT NOT NULL,               -- data 폴더 기준 경로 (예: images/20261215/xxx.jpg)
+    width INTEGER,
+    height INTEGER,
+    model TEXT,                       -- 판정한 모델 파일 이름
+    detections TEXT,                  -- 사진 속 모든 박스 (JSON 목록): bottle_id, label, score, clean_score, contaminated_score, box
+    received_at TEXT NOT NULL         -- 서버가 받은 시각
+);
+CREATE INDEX IF NOT EXISTS idx_images_batch ON images(batch_id);
+CREATE INDEX IF NOT EXISTS idx_images_reason ON images(reason);
 """
+
+BOTTLE_COLUMNS = ("bottle_id", "ts", "batch_id", "label", "confidence", "clean_score", "contaminated_score",
+                  "frames", "flips", "minority_pct", "confused", "model")
+IMAGE_COLUMNS = ("image_id", "ts", "batch_id", "reason", "bottle_id", "path", "width", "height", "model",
+                 "detections", "received_at")
 
 
 def connect() -> sqlite3.Connection:
@@ -185,4 +222,55 @@ def history(limit: int = 200) -> list[dict]:
             "SELECT b.*, s.* , b.batch_id AS batch_id FROM batches b "
             "LEFT JOIN batch_summaries s ON s.batch_id = b.batch_id "
             "WHERE b.status = '종료' ORDER BY b.ended_at DESC LIMIT ?", (limit,)).fetchall()
+    return [dict(r) for r in rows]
+
+
+# ---------------- 카메라 병 판정·학습용 사진 ----------------
+
+def _insert_ignore(table: str, columns: tuple, row: dict) -> bool:
+    """정해진 열만 넣는다. 같은 기본키가 이미 있으면 넣지 않고 False"""
+    cols = ", ".join(columns)
+    marks = ", ".join("?" for _ in columns)
+    with connect() as conn:
+        cur = conn.execute(f"INSERT OR IGNORE INTO {table} ({cols}) VALUES ({marks})",
+                           tuple(row.get(c) for c in columns))
+        return cur.rowcount == 1
+
+
+def insert_bottle(row: dict) -> bool:
+    """병 판정 1건 기록. 같은 bottle_id가 이미 있으면 False (MQTT QoS 1은 같은 메시지가 두 번 올 수 있음)"""
+    return _insert_ignore("bottles", BOTTLE_COLUMNS, row)
+
+
+def list_bottles(limit: int = 50, batch_id: str | None = None) -> list[dict]:
+    with connect() as conn:
+        if batch_id:
+            rows = conn.execute("SELECT * FROM bottles WHERE batch_id = ? ORDER BY ts DESC LIMIT ?",
+                                (batch_id, limit)).fetchall()
+        else:
+            rows = conn.execute("SELECT * FROM bottles ORDER BY ts DESC LIMIT ?", (limit,)).fetchall()
+    return [dict(r) for r in rows]
+
+
+def insert_image(row: dict) -> bool:
+    return _insert_ignore("images", IMAGE_COLUMNS, row)
+
+
+def get_image(image_id: str) -> dict | None:
+    with connect() as conn:
+        row = conn.execute("SELECT * FROM images WHERE image_id = ?", (image_id,)).fetchone()
+    return dict(row) if row else None
+
+
+def list_images(limit: int = 50, batch_id: str | None = None, reason: str | None = None) -> list[dict]:
+    where, args = [], []
+    if batch_id:
+        where.append("batch_id = ?")
+        args.append(batch_id)
+    if reason:
+        where.append("reason = ?")
+        args.append(reason)
+    sql = "SELECT * FROM images" + (" WHERE " + " AND ".join(where) if where else "") + " ORDER BY ts DESC LIMIT ?"
+    with connect() as conn:
+        rows = conn.execute(sql, (*args, limit)).fetchall()
     return [dict(r) for r in rows]
