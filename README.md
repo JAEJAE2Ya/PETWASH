@@ -9,7 +9,10 @@
 ```
 [장치/시뮬레이터] --MQTT--> [Mosquitto] --MQTT--> [FastAPI 서버] --WebSocket--> [웹 브라우저]
    센서·카메라·상태                                  │  ├─ InfluxDB 3 (센서 값, 카메라 판정)
-   ← 목표값(setpoint)                                │  └─ SQLite (배치, 목표값·결정 이력, 배치 요약)
+   ← 목표값(setpoint)                                │  ├─ SQLite (배치, 목표값·결정 이력, 배치 요약, 병 판정, 사진 목록)
+                                                     │  └─ data/images/ (학습용 사진 파일)
+[카메라 판정 프로그램] --MQTT 병 판정--> [Mosquitto]   │
+   device/camera_client.py --HTTP 학습용 사진-------->┘
 ```
 
 ## 1. 준비물 (Windows 11 기준)
@@ -50,6 +53,14 @@ Copy-Item .env.example .env
 notepad .env
 ```
 
+실제 카메라 판정 프로그램도 쓸 때는 아래도 설치하고, `.env`의 `CAMERA_MODEL=` 뒤에 모델 파일(.xml) 경로를 넣는다.
+경로의 `\`는 `/`로 쓴다 (InfluxDB를 이 폴더에서 실행하면 InfluxDB도 이 `.env`를 읽는데, `\`가 있으면 시작하지 못한다).
+Intel RealSense 카메라를 쓰면 `pyrealsense2`도 설치한다.
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -r requirements-camera.txt
+```
+
 ## 3. 실행
 
 터미널 두 개를 열고 각각 PET 폴더에서 실행한다.
@@ -67,6 +78,40 @@ notepad .env
 ```
 
 브라우저에서 http://localhost:8000 을 연다. 종료는 각 터미널에서 Ctrl+C.
+
+### 실제 카메라로 판정할 때
+
+시뮬레이터를 "실제 카메라 모드"로 켜면 가짜 병 판정을 보내지 않는다. 세척조·제어 시뮬레이션은 그대로 돌고, 세척조의 오염 비율은 실제 카메라 판정으로 정해진다.
+
+**터미널 2: 장치 시뮬레이터 (실제 카메라 모드)**
+
+```powershell
+.\.venv\Scripts\python.exe -m device.simulator --real-camera
+```
+
+**터미널 3: 카메라 판정 프로그램** (`--source 0`은 첫 번째 카메라, `realsense`는 Intel RealSense)
+
+```powershell
+.\.venv\Scripts\python.exe -m device.camera_client --source 0
+```
+
+판정 프로그램은 서버에서 진행 중인 배치를 받아 오고, 이후 배치 시작·종료 명령을 따라간다. 판정 화면에서 q 또는 Esc로 끝낸다.
+
+- **병 판정**: 병이 화면의 판정선(노란 선, 기본값 `--line y:0.5` = 높이 50% 가로선)을 지날 때 한 번 판정해서 MQTT `petwash/camera/result`로 보낸다.
+  그 병이 찍힌 프레임들의 점수를 평균 내서 정한다. 병끼리 겹치지 않는다는 전제(컨베이어 진동으로 분리)의 단순 추적이다.
+  병이 좌우로 지나가면 `--line x:0.5`처럼 세로선을 쓴다.
+- **즉시 제어에 쓸 때**: 제어 장치(PLC, 라즈베리파이 등)가 MQTT `petwash/camera/result`를 구독하면 된다. 병마다 `bottle_id`가 있으므로 같은 메시지가 두 번 와도 걸러낼 수 있다.
+- **학습용 사진**: 5초마다 1장(`--save-interval`) + 헷갈린 병의 사진을 서버로 보낸다.
+  헷갈린 병은 평균 점수가 0.6 미만(`--low-conf`, "신뢰도 낮음")이거나, 프레임마다 판정이 바뀌어 적은 쪽이 30% 이상(`--flip-ratio`, "판정 바뀜")인 병이다. 그 병이 가장 애매하게 찍힌 프레임을 보낸다.
+  사진은 먼저 `data\camera_spool\`에 저장한 뒤 서버로 올리고 지운다. 서버가 꺼져 있으면 쌓아 두었다가 다시 보낸다.
+
+시험용으로 사진 폴더나 `*.jpg` 패턴도 영상처럼 넣을 수 있다 (파일 이름 끝 숫자 순서로 읽음, `--fps`로 1초에 몇 장으로 칠지 정함). 화면 없이 돌리려면 `--no-show`.
+
+```powershell
+.\.venv\Scripts\python.exe -m device.camera_client --source "D:\data\frames\*.jpg" --fps 10 --no-show
+```
+
+나머지 옵션은 `--help`로 볼 수 있다.
 
 ## 4. 시연 순서
 
@@ -101,12 +146,14 @@ server/
   recommend.py    규칙 기반 추천 로직
   config.py       .env·recipes.yaml 읽기/쓰기, 안전 한계 검사, 등급 제안
 device/
-  simulator.py    가짜 장치 (MQTT 통신 + 메인 루프)
+  simulator.py    가짜 장치 (MQTT 통신 + 메인 루프), --real-camera 로 실제 카메라 판정 사용
   sensors.py      SensorReader / Actuators / CameraReader 인터페이스와 시뮬레이션 구현
   controller.py   로컬 제어 (히스테리시스 on/off + 안전 한계)
+  camera_client.py  카메라 판정 프로그램 (YOLOv7 OpenVINO 모델, 추적·판정선, MQTT 전송, 학습용 사진 업로드)
 web/              index.html, app.js, style.css (빌드 도구 없음, Chart.js CDN)
 config/recipes.yaml  등급별 레시피, 임계값, 안전 한계
-data/             SQLite 파일 (git 제외)
+requirements-camera.txt  카메라 판정 프로그램용 패키지
+data/             SQLite 파일, 학습용 사진(images/), 업로드 대기 사진(camera_spool/) (git 제외)
 ```
 
 ## 6. MQTT 토픽 (JSON, 시간은 ISO8601)
@@ -114,7 +161,7 @@ data/             SQLite 파일 (git 제외)
 | 토픽 | 방향 | 내용 |
 |---|---|---|
 | `petwash/sensor/wash` | 장치→서버, 2초 | concentration_pct, temp_c, turbidity_ntu, level_pct, pump_on, heater_on |
-| `petwash/camera/result` | 장치→서버, 병마다 | batch_id, label(contaminated/clean), confidence |
+| `petwash/camera/result` | 장치→서버, 병마다 | batch_id, label(contaminated/clean), confidence. 카메라 판정 프로그램은 bottle_id, clean_score, contaminated_score, frames(찍힌 프레임 수), flips(판정이 바뀐 횟수), minority_pct, confused(헷갈림 이유), model 도 보낸다 |
 | `petwash/control/setpoint` | 서버→장치 | batch_id, target_concentration_pct, target_temp_c, wash_time_min, issued_by, issued_at |
 | `petwash/device/status` | 장치→서버, 5초 (하트비트) | state, message, applied(적용 중 목표값), last_command(마지막 명령 적용/거부), remaining_s |
 | `petwash/control/batch` | 서버→장치 (**추가**) | batch_id, action: start / stop / replace_water |
@@ -128,14 +175,26 @@ data/             SQLite 파일 (git 제외)
 
 ## 7. 데이터 저장
 
-- **InfluxDB (`petwash`)**: `wash_sensor`(센서 값), `camera_result`(병 판정, batch_id 태그)
+- **InfluxDB (`petwash`)**: `wash_sensor`(센서 값), `camera_result`(병 판정, batch_id 태그, 카메라 판정 프로그램이면 bottle_id 필드)
 - **SQLite (`data/petwash.db`)**
   - `batches`: 배치, 판정 집계, 제안·확정 등급
   - `setpoints`: 보낸 목표값과 장치 적용/거부 결과
   - `decisions`: 추천에 대한 작업자 결정(추천 승인 / 수동 수정 / 세척수 교체 지시)
   - `batch_summaries`: 배치 종료 시 요약. InfluxDB 3 Core는 긴 기간 조회에 제약이 있어서 따로 저장한다.
+  - `bottles`: 카메라 판정 프로그램의 병별 판정 (점수, 프레임 수, 판정 바뀜, 헷갈림 이유). 같은 `bottle_id`가 두 번 오면 한 번만 집계한다.
+  - `images`: 학습용 사진 목록 (찍은 시각, 배치, 저장 이유, 병 번호, 파일 경로, 모델, 사진 속 검출 결과)
+- **사진 파일 (`data/images/날짜/`)**: 사진은 DB에 넣지 않고 파일로 저장하며, `images` 표에 경로를 적는다.
 
-처음부터 다시 시작하려면 서버를 끄고 `data\petwash.db`를 지운다.
+학습용 사진은 아래 API로 꺼낼 수 있다. 재학습할 때 `reason`(주기 / 신뢰도 낮음 / 판정 바뀜 / 신뢰도 낮음+판정 바뀜)으로 골라 쓰면 된다.
+
+| API | 내용 |
+|---|---|
+| `GET /api/images?batch_id=&reason=&limit=` | 사진 목록 (최근 것부터, `detections`에 사진 속 병 박스·점수) |
+| `GET /api/images/{image_id}/file` | 사진 파일 (JPEG) |
+| `GET /api/bottles?batch_id=&limit=` | 병별 판정 |
+| `POST /api/images` | 사진 올리기 (카메라 판정 프로그램이 사용, 같은 `image_id`는 한 번만 저장) |
+
+처음부터 다시 시작하려면 서버를 끄고 `data\petwash.db`와 `data\images\`를 지운다.
 
 ## 8. 라즈베리파이로 옮길 때
 
@@ -143,7 +202,7 @@ data/             SQLite 파일 (git 제외)
 
 - `SensorReader.read()`: 전도도 센서 + ADS1115(농도), DS18B20(온도), HX711 로드셀(수위), 탁도 센서
 - `Actuators.set_pump()` / `set_heater()`: GPIO 릴레이
-- `CameraReader.classify()`: Intel RealSense + 분류 모델
+- `CameraReader.classify()`: Intel RealSense + 분류 모델. 실제 카메라 판정은 별도 프로그램 `device/camera_client.py`가 맡고, 시뮬레이터는 `--real-camera`로 그 판정을 받아 쓴다.
 
 서버나 네트워크가 끊겨도 장치는 마지막 목표값과 안전 한계 안에서 계속 제어한다. 다만 지금은 목표값을 메모리에만 들고 있어서, 장치가 재부팅되면 목표값이 사라진다.
 
@@ -155,3 +214,7 @@ data/             SQLite 파일 (git 제외)
 - **시뮬레이터 재시작**: 시뮬레이터를 다시 켜면 진행 중이던 세척 상태가 사라진다. 서버의 배치는 그대로 남으므로 "추천 승인"을 다시 누르면 이어서 세척한다. 숨겨진 오염도도 사라져서 탁도가 오르지 않는다.
 - **10배 가속 중 데이터 양**: 센서 값이 초당 5건씩 쌓인다. 10분 가속하면 InfluxDB에 약 3,000건이 쌓이는데, 시연 용도로는 문제없는 양이다.
 - **보안**: 로그인·권한 기능이 없다. 수업용 로컬 프로토타입 전제다.
+- **카메라 추적 전제**: 병끼리 겹치지 않고 연속 영상(초당 10장 이상)일 때를 전제로 한 단순 추적이다.
+  AI Hub 사진처럼 병이 쌓여 있거나 프레임이 띄엄띄엄이면 다른 병이 같은 병으로 이어져 "판정 바뀜"이 많이 나온다.
+- **브로커가 끊겼을 때의 판정**: MQTT 브로커에 연결되지 않은 동안의 병 판정은 보내지 않고 버린다 (지난 판정은 즉시 제어에 쓸모가 없음). 종료할 때 버린 개수를 로그에 남긴다.
+- **사진 용량**: 학습용 사진은 지우지 않고 계속 쌓인다 (1장 약 0.3~0.7MB). 오래 돌리면 `data\images\`를 따로 옮기거나 정리해야 한다.

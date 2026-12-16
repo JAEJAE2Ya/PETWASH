@@ -45,14 +45,17 @@ class InfluxStore:
         self._write(p)
 
     def write_camera(self, d: dict):
+        p = Point("camera_result")
+        if d.get("batch_id"):  # 진행 중 배치가 없을 때의 판정은 batch_id 태그 없이 저장
+            p = p.tag("batch_id", str(d["batch_id"]))
         p = (
-            Point("camera_result")
-            .tag("batch_id", str(d["batch_id"]))
-            .field("label", d["label"])
+            p.field("label", d["label"])
             .field("contaminated", d["label"] == "contaminated")
             .field("confidence", float(d["confidence"]))
             .time(datetime.fromisoformat(d["ts"]))
         )
+        if d.get("bottle_id"):  # 실제 카메라 판정: SQLite bottles 표·학습용 사진과 연결하는 번호
+            p = p.field("bottle_id", str(d["bottle_id"]))
         self._write(p)
 
     def query(self, sql: str) -> list[dict]:

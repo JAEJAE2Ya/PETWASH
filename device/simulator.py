@@ -1,11 +1,15 @@
 """가짜 장치(시뮬레이터): 실제 장비 없이 전체 흐름을 시연한다
 
 실행 (PET 폴더에서):  .venv\\Scripts\\python -m device.simulator
+실제 카메라와 함께:   .venv\\Scripts\\python -m device.simulator --real-camera
+  가짜 카메라 판정을 보내지 않는다. 대신 실제 카메라(device/camera_client.py)의 판정을 받아서
+  진행 중 배치의 오염 비율을 세척조 시뮬레이션에 쓴다. 세척조·제어 시뮬레이션은 그대로 동작한다.
 
 시연용 가속: 웹 화면의 "(테스트) 10배 가속" 버튼 → petwash/control/sim 토픽으로 배속이 온다.
 장치 안의 시간(가열, 약품 소모, 세척 타이머, 카메라 판정)이 배속만큼 빨리 흐른다.
 실제 장치(라즈베리파이)는 이 토픽을 구독하지 않는다.
 """
+import argparse
 import json
 import logging
 import os
@@ -45,7 +49,10 @@ def now_iso() -> str:
 
 
 class Simulator:
-    def __init__(self):
+    def __init__(self, real_camera: bool = False):
+        self.real_camera = real_camera  # True: 가짜 판정 대신 실제 카메라 판정을 받아 쓴다
+        self.camera_counts = {"contaminated": 0, "clean": 0}  # 실제 카메라 모드: 진행 중 배치의 판정 집계
+        self.seen_bottles: set[str] = set()  # 실제 카메라 모드: 같은 병이 두 번 와도 한 번만 센다
         self.tank = SimulatedWashTank()
         self.camera = SimulatedCamera()
         self.speed = 1          # 배속 (1 = 실제 시간)
@@ -70,7 +77,10 @@ class Simulator:
             log.error("MQTT 연결 실패: %s", reason_code)
             return
         log.info("MQTT 연결됨")
-        client.subscribe([(TOPIC_SETPOINT, 1), (TOPIC_BATCH, 1), (TOPIC_SIM, 1)])
+        topics = [(TOPIC_SETPOINT, 1), (TOPIC_BATCH, 1), (TOPIC_SIM, 1)]
+        if self.real_camera:
+            topics.append((TOPIC_CAMERA, 1))
+        client.subscribe(topics)
 
     def _on_message(self, client, userdata, msg):
         try:
@@ -107,8 +117,33 @@ class Simulator:
                 self.speed = speed
                 log.info("시연용 배속: x%d", speed)
                 self.publish_status()
+        elif topic == TOPIC_CAMERA and self.real_camera:
+            self.count_real_bottle(msg)
+
+    def count_real_bottle(self, msg: dict):
+        """실제 카메라 모드: 진행 중 배치의 판정 결과로 세척조의 숨겨진 오염 비율을 정한다"""
+        if not self.batch_id or msg.get("batch_id") != self.batch_id:
+            return
+        bottle_id = msg.get("bottle_id")
+        if bottle_id:
+            if bottle_id in self.seen_bottles:
+                return
+            self.seen_bottles.add(bottle_id)
+        key = "contaminated" if msg.get("label") == "contaminated" else "clean"
+        self.camera_counts[key] += 1
+        self.tank.hidden_ratio = self.camera_counts["contaminated"] / sum(self.camera_counts.values())
 
     def start_batch(self, batch_id):
+        if self.real_camera:
+            # 병 판정은 실제 카메라가 보낸다. 오염 비율은 판정이 들어올 때마다 다시 계산
+            self.batch_id = batch_id
+            self.camera_counts = {"contaminated": 0, "clean": 0}
+            self.seen_bottles.clear()
+            self.tank.hidden_ratio = 0.0
+            self.bottles_left = 0
+            self.ctrl.stop("새 배치: 카메라 판정 중")
+            log.info("배치 %s 시작 (실제 카메라 모드: 카메라 판정으로 오염 비율을 정함)", batch_id)
+            return
         # 이 배치의 "숨겨진 실제 오염도"를 랜덤으로 정한다 (서버는 카메라 판정으로만 추정)
         ratio = random.uniform(0.0, 0.9)
         self.batch_id = batch_id
@@ -204,4 +239,10 @@ class Simulator:
 
 
 if __name__ == "__main__":
-    Simulator().run()
+    ap = argparse.ArgumentParser(description="PETWASH 가짜 장치(시뮬레이터)")
+    ap.add_argument("--real-camera", action="store_true",
+                    help="가짜 카메라 판정을 끄고, 실제 카메라(device/camera_client.py)의 판정을 받아 쓴다")
+    args = ap.parse_args()
+    if args.real_camera:
+        log.info("실제 카메라 모드: 가짜 카메라 판정을 보내지 않습니다")
+    Simulator(real_camera=args.real_camera).run()
