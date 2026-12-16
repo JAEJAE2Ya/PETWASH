@@ -22,6 +22,7 @@ from . import ai, config, db
 from .influx import InfluxStore
 from .mqtt_bridge import MqttBridge
 from .recommend import DecayTracker, recommend
+from .tank_sensor import validate_tank_reading
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
 log = logging.getLogger("server")
@@ -44,6 +45,7 @@ class WsManager:
 # ---- 서버 전역 상태 (학생 프로젝트이므로 단순하게 메모리에 보관) ----
 state = {
     "sensor": None,         # 마지막 센서 값
+    "tank_readings": {},    # 출처와 수조별 최신 센서 값
     "device_status": None,  # 마지막 장치 상태(하트비트)
     "device_online": False,
     "last_setpoint": None,  # 마지막으로 보낸 목표값 + 장치 적용 결과
@@ -77,6 +79,26 @@ def push(msg: dict):
 def on_mqtt_message(topic: str, payload: dict):
     global last_heartbeat, device_clock, last_sensor_real
     if topic == config.TOPIC_SENSOR:
+        if not isinstance(payload, dict):
+            log.warning("Malformed sensor payload")
+            return
+        if "tank_id" in payload or "source" in payload or "turbidity_raw" in payload:
+            try:
+                reading = validate_tank_reading(payload)
+            except ValueError as exc:
+                log.warning("Invalid tank reading: %s", exc)
+                return
+            key = reading["source"] + ":" + reading["tank_id"]
+            previous = state["tank_readings"].get(key)
+            is_latest = previous is None or (
+                datetime.fromisoformat(reading["ts"]) > datetime.fromisoformat(previous["ts"])
+            )
+            if is_latest:
+                state["tank_readings"][key] = reading
+            influx.write_tank_sensor(reading)
+            if is_latest:
+                push({"type": "tank_sensor", "data": reading})
+            return
         now = time.time()
         if last_sensor_real is not None:
             device_clock += (now - last_sensor_real) * payload.get("time_scale", 1)
@@ -260,6 +282,9 @@ def build_ai_context(trigger: str, request_text: str) -> dict:
     """AI에게 보낼 자료: 지금 배치·세척수·세척 진행 상태, 레시피·안전 한계, 검사 결과가 있는 지난 배치"""
     b = state["batch"]
     s = state["sensor"] or {}
+    tank_a = state["tank_readings"].get("real:A")
+    if tank_a and time.time() - datetime.fromisoformat(tank_a["ts"]).timestamp() > config.HEARTBEAT_TIMEOUT_S:
+        tank_a = None
     st = state["device_status"] or {}
     rec = state["recommendation"] or {}
     recipes = config.load_recipes()
@@ -289,6 +314,7 @@ def build_ai_context(trigger: str, request_text: str) -> dict:
             "suggested_grade": b["suggested_grade"], "final_grade": b["final_grade"],
         },
         "water": {k: _round(s.get(k)) for k in ("concentration_pct", "temp_c", "turbidity_ntu", "level_pct")} if s else None,
+        "tank_a_live": tank_a,
         "wash": {
             "device_state": st.get("state"),
             "applied": target,
@@ -460,6 +486,7 @@ app = FastAPI(title="PETWASH", lifespan=lifespan)
 def snapshot() -> dict:
     return {
         **state,
+        "tank_readings": state["tank_readings"].copy(),
         "mqtt_connected": mqtt_bridge.connected,
         "influx_error": influx.last_error,
         "recipes": config.load_recipes(),

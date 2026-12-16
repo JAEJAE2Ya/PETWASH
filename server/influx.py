@@ -44,6 +44,21 @@ class InfluxStore:
         p = p.field("pump_on", bool(d["pump_on"])).field("heater_on", bool(d["heater_on"]))
         self._write(p)
 
+    def write_tank_sensor(self, d: dict):
+        fields = ("temp_c", "turbidity_raw", "turbidity_pct", "level_pct")
+        if all(d.get(f) is None for f in fields):
+            return
+        p = (
+            Point("wash_tank_sensor")
+            .tag("tank_id", d["tank_id"])
+            .tag("source", d["source"])
+            .time(datetime.fromisoformat(d["ts"]))
+        )
+        for f in fields:
+            if d.get(f) is not None:
+                p = p.field(f, int(d[f]) if f == "turbidity_raw" else float(d[f]))
+        self._write(p)
+
     def write_camera(self, d: dict):
         p = Point("camera_result")
         if d.get("batch_id"):  # 진행 중 배치가 없을 때의 판정은 batch_id 태그 없이 저장

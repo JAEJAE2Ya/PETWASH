@@ -6,6 +6,7 @@ const $ = (id) => document.getElementById(id);
 const app = {
   recipes: null,
   sensor: null,
+  tankReadings: {},
   deviceStatus: null,
   deviceOnline: false,
   mqttConnected: true,
@@ -145,6 +146,12 @@ function renderSensor() {
   onOff($("v-heater"), d.heater_on);
 }
 
+function realTankOnline() {
+  const reading = app.tankReadings["real:A"];
+  return app.wsOpen && app.mqttConnected && reading &&
+    Date.now() - Date.parse(reading.ts) < 15000;
+}
+
 function renderDevice() {
   const s = app.deviceStatus;
   const t = currentTargets();
@@ -152,7 +159,10 @@ function renderDevice() {
   $("t-temp").textContent = t.temp != null ? `목표 ${t.temp}°C` : "목표 없음";
   $("t-turb").textContent = t.turb != null ? `교체 기준 ${t.turb} NTU` : "";
 
-  if (!app.deviceOnline) {
+  if (realTankOnline()) {
+    $("v-device").textContent = "수조 A 연결됨";
+    $("v-device").className = "value on-text";
+  } else if (!app.deviceOnline) {
     $("v-device").textContent = "연결 끊김";
     $("v-device").className = "value off-text";
   } else if (s) {
@@ -173,7 +183,12 @@ function renderAlerts() {
   const list = [];
   if (!app.wsOpen) list.push(["bad", "서버와 연결이 끊겼습니다. 다시 연결하는 중…"]);
   else {
-    if (!app.deviceOnline) list.push(["bad", "장치 연결 끊김: 15초 이상 하트비트가 없습니다"]);
+    if (!app.deviceOnline && !realTankOnline()) {
+      const message = app.tankReadings["real:A"]
+        ? "수조 A 연결 끊김 · 최근 15초 동안 실측 데이터가 들어오지 않았습니다"
+        : "장치 연결 끊김 · 최근 장치 상태 신호가 없습니다";
+      list.push(["bad", message]);
+    }
     if (!app.mqttConnected) list.push(["bad", "서버가 MQTT 브로커에 연결되지 않았습니다"]);
     if (app.influxError) list.push(["warn", "InfluxDB 저장 문제: " + app.influxError]);
     // 추천 중 "주의(alert)" 항목은 대시보드에도 경고로 띄운다 (탁도 초과, 등급 상향 검토 등)
@@ -694,7 +709,29 @@ function renderSpeed() {
 
 $("btn-speed").onclick = () => api("POST", "/api/device/speed", { speed: currentSpeed() > 1 ? 1 : 10 });
 
+function renderTankSensors() {
+  const body = $("tank-sensor-rows");
+  body.replaceChildren();
+  for (const source of ["real", "mock"]) {
+    for (const tank of ["A"]) {
+      const reading = app.tankReadings[source + ":" + tank];
+      const row = body.insertRow();
+      const values = [
+        tank,
+        source === "real" ? "실측" : "가상",
+        reading?.temp_c?.toFixed(2) ?? "—",
+        reading?.turbidity_pct != null ? `${reading.turbidity_pct.toFixed(1)}% (상대)`
+          : reading?.turbidity_raw != null ? `${reading.turbidity_raw} (ADC)` : "—",
+        reading?.level_pct?.toFixed(1) ?? "—",
+        reading ? new Date(reading.ts).toLocaleString("ko-KR") : "수신 대기",
+      ];
+      for (const value of values) row.insertCell().textContent = value;
+    }
+  }
+}
+
 function renderAll() {
+  renderTankSensors();
   renderSensor();
   renderSpeed();
   renderRecommendation();
@@ -733,6 +770,7 @@ function connect() {
       case "snapshot":
         app.recipes = msg.data.recipes;
         app.sensor = msg.data.sensor;
+        app.tankReadings = msg.data.tank_readings ?? {};
         app.deviceStatus = msg.data.device_status;
         app.deviceOnline = msg.data.device_online;
         app.mqttConnected = msg.data.mqtt_connected;
@@ -784,6 +822,9 @@ function connect() {
         app.sensor = msg.data;
         addPoint(msg.data);
         break;
+      case "tank_sensor":
+        app.tankReadings[msg.data.source + ":" + msg.data.tank_id] = msg.data;
+        break;
       case "device_status":
         app.deviceStatus = msg.data;
         break;
@@ -800,3 +841,9 @@ function connect() {
 }
 
 connect();
+setInterval(() => {
+  if (app.tankReadings["real:A"]) {
+    renderDevice();
+    renderAlerts();
+  }
+}, 1000);
