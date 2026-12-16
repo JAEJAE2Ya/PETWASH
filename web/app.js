@@ -233,13 +233,18 @@ async function sendSetpoint(body) {
   return res.json();
 }
 
-$("btn-send").onclick = () =>
-  sendSetpoint({
+$("btn-send").onclick = async () => {
+  // "고쳐서 보내기"로 AI 제안 값을 가져온 경우, 그 제안을 고쳐 보낸 것으로 기록되게 제안 번호를 함께 보낸다
+  const fromAi = app.ai && app.editingProposalId === app.ai.proposal_id ? app.ai.proposal_id : null;
+  const ok = await sendSetpoint({
     target_concentration_pct: Number($("s-conc").value),
     target_temp_c: Number($("s-temp").value),
     wash_time_min: Number($("s-time").value),
     issued_by: "operator",
+    ai_proposal_id: fromAi,
   });
+  if (ok) app.editingProposalId = null;
+};
 
 function fmtTime(iso) {
   return iso ? new Date(iso).toLocaleString("ko-KR", { hour12: false }) : "-";
@@ -390,10 +395,10 @@ function renderBatch() {
 async function loadBatches() {
   const rows = await (await fetch("/api/batches")).json();
   $("batch-list").innerHTML = rows.length === 0
-    ? `<tr><td colspan="10">배치가 없습니다</td></tr>`
+    ? `<tr><td colspan="9">배치가 없습니다</td></tr>`
     : rows.map((b) => `<tr>
         <td>${b.batch_id}</td>
-        <td>${b.status}</td>
+        <td>${b.status}${b.status === "생성됨" ? ` <button data-start="${b.batch_id}">시작</button>` : ""}</td>
         <td>${b.note || ""}</td>
         <td>${b.contaminated_n} / ${b.clean_n}</td>
         <td>${b.ratio_pct == null ? "-" : b.ratio_pct + "%"}</td>
@@ -401,7 +406,6 @@ async function loadBatches() {
         <td>${b.final_grade ?? "-"}</td>
         <td>${b.started_at ? fmtTime(b.started_at) : "-"}</td>
         <td>${b.ended_at ? fmtTime(b.ended_at) : "-"}</td>
-        <td>${b.status === "생성됨" ? `<button data-start="${b.batch_id}">시작</button>` : ""}</td>
       </tr>`).join("");
   $("batch-list").querySelectorAll("[data-start]").forEach((btn) =>
     (btn.onclick = () => api("POST", `/api/batches/${btn.dataset.start}/start`, null, "batch-error")));
@@ -429,38 +433,121 @@ function syncSlidersToGrade() {
   filledGrade = g;
 }
 
-// ---------------- 추천 조치 ----------------
+// ---------------- 점검 항목 (규칙 기반) ----------------
 function renderRecommendation() {
   const r = app.recommendation;
   if (!r || !r.available) {
     $("rec-head").textContent = r ? r.message : "-";
     $("rec-items").innerHTML = "";
-    $("btn-approve").disabled = true;
     return;
   }
   const t = r.target;
-  // 승인 버튼: 이미 장치가 이 목표값으로 제어 중이면 "적용됨"으로 잠근다
-  const btn = $("btn-approve");
-  if (r.applied) {
-    app.approving = false;
-    btn.disabled = true;
-    btn.className = "done";
-    btn.textContent = "✓ 장치에 적용됨 · 이 목표값으로 제어 중";
-  } else if (app.approving) {
-    btn.disabled = true;
-    btn.className = "primary";
-    btn.textContent = "전송 중… 장치 응답 대기";
-  } else {
-    btn.disabled = false;
-    btn.className = "primary";
-    btn.textContent = "추천 승인 (레시피 목표값 전송)";
-  }
-  $("rec-head").innerHTML = `배치 <b>${r.batch_id}</b> · 등급 ${r.grade} (${r.grade_name}) 레시피 목표: ` +
-    `농도 ${t.target_concentration_pct}% · 온도 ${t.target_temp_c}°C · 세척 ${t.wash_time_min}분`;
+  $("rec-head").innerHTML = `배치 <b>${r.batch_id}</b> · 등급 ${r.grade} (${r.grade_name}) · ` + (t
+    ? `적용 중 목표: 농도 ${t.target_concentration_pct}% · 온도 ${t.target_temp_c}°C · 세척 ${t.wash_time_min}분`
+    : "적용 중인 목표값 없음");
   $("rec-items").innerHTML = r.items
     .map((i) => `<li class="${i.level}"><div class="act">${i.action}</div><div class="why">근거: ${i.reason}</div></li>`)
     .join("");
 }
+
+// ---------------- AI 세척 조건 제안 ----------------
+// AI 글에는 <, & 같은 문자가 들어갈 수 있으므로 화면에 넣기 전에 바꾼다
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g,
+  (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+
+// 장치가 이 제안 값 그대로 제어 중인지
+function aiAppliedOnDevice(a) {
+  const ap = app.deviceStatus && app.deviceStatus.applied;
+  const p = a.proposal;
+  return !!(ap && p && app.deviceOnline && ap.batch_id === a.batch_id
+    && Number(ap.target_concentration_pct) === p.target_concentration_pct
+    && Number(ap.target_temp_c) === p.target_temp_c && Number(ap.wash_time_min) === p.wash_time_min);
+}
+
+function renderAi() {
+  const a = app.ai;
+  const r = app.recommendation;
+  const box = $("ai-box");
+  const approve = $("btn-ai-approve");
+  const gradeReady = !!(app.batch && app.batch.final_grade != null);
+  $("btn-ai-ask").disabled = !gradeReady || !!(a && a.status === "running");
+  $("btn-ai-edit").disabled = true;
+  approve.disabled = true;
+  approve.className = "primary";
+  approve.textContent = "승인하여 적용";
+
+  if (!a) {
+    box.innerHTML = `<p class="hint">${gradeReady ? "AI 제안이 없습니다" : esc((r && r.message) || "진행 중인 배치가 없습니다.")}</p>`;
+    return;
+  }
+  const head = `<p class="hint">${esc(a.trigger)}${a.request_text ? ` · 요청: ${esc(a.request_text)}` : ""} · ${fmtTime(a.requested_at)}</p>`;
+  if (a.status === "running") {
+    box.innerHTML = head + `<p class="st-wait">AI가 세척 조건을 만드는 중… (보통 10~30초)</p>`;
+    return;
+  }
+  if (a.status === "error") {
+    box.innerHTML = head + `<p class="st-bad">제안을 받지 못했습니다: ${esc(a.error)}</p>`;
+    return;
+  }
+  const p = a.proposal;
+  const cur = r && r.target; // 지금 장치에 적용 중인 값 (있으면 옆에 같이 보여 줌)
+  const now = (v, c, unit) => (c == null || c === v ? "" : ` <span class="hint">(지금 ${c}${unit})</span>`);
+  const list = (items, cls = "") => `<ul class="ai-list ${cls}">${items.map((x) => `<li>${esc(x)}</li>`).join("")}</ul>`;
+  box.innerHTML = head + `
+    <p class="ai-summary">${esc(p.summary)}</p>
+    <table class="kv">
+      <tr><th>약품 농도</th><td><b>${p.target_concentration_pct} %</b>${now(p.target_concentration_pct, cur && cur.target_concentration_pct, "%")}</td></tr>
+      <tr><th>온도</th><td><b>${p.target_temp_c} °C</b>${now(p.target_temp_c, cur && cur.target_temp_c, "°C")}</td></tr>
+      <tr><th>세척 시간</th><td><b>${p.wash_time_min} 분</b>${now(p.wash_time_min, cur && cur.wash_time_min, "분")}</td></tr>
+      <tr><th>예상</th><td>${esc(p.expected_effect)}</td></tr>
+      ${p.referenced_batches.length ? `<tr><th>참고한 배치</th><td>${p.referenced_batches.map(esc).join(", ")}</td></tr>` : ""}
+    </table>
+    <div class="ai-sub">근거</div>${list(p.reasons)}
+    ${p.cautions.length ? `<div class="ai-sub">주의</div>${list(p.cautions, "warn")}` : ""}
+    ${p.replace_water ? `<p class="st-bad">세척수 교체 권장</p>` : ""}
+    ${a.limit_errors.length ? `<p class="st-bad">안전 한계 밖이라 승인할 수 없습니다: ${a.limit_errors.map(esc).join(", ")}</p>` : ""}
+    <p class="hint">${esc(a.model)} · ${a.latency_s}초</p>`;
+
+  if (a.decision) {
+    approve.className = "done";
+    approve.textContent = aiAppliedOnDevice(a) ? "✓ 장치에 적용됨"
+      : a.decision === "승인" ? "✓ 승인함 · 장치 응답 대기" : "✓ 고쳐서 보냄";
+    return;
+  }
+  if (app.aiApproving) {
+    approve.textContent = "전송 중…";
+    return;
+  }
+  approve.disabled = a.limit_errors.length > 0;
+  $("btn-ai-edit").disabled = false;
+}
+
+$("btn-ai-approve").onclick = async () => {
+  const a = app.ai;
+  if (!a) return;
+  app.aiApproving = true;
+  renderAi();
+  await api("POST", "/api/ai/approve", { proposal_id: a.proposal_id }, "ai-error");
+  app.aiApproving = false;
+  renderAi();
+};
+
+$("btn-ai-edit").onclick = () => {
+  const a = app.ai;
+  if (!a || !a.proposal) return;
+  const p = a.proposal;
+  fillSliders({ concentration_pct: p.target_concentration_pct, temp_c: p.target_temp_c, wash_time_min: p.wash_time_min });
+  app.editingProposalId = a.proposal_id;
+  $("s-conc").focus();
+  showToast("AI 제안 값을 수동 조절에 넣었습니다. 고친 뒤 '이 값으로 전송'을 누르세요");
+};
+
+async function askAi() {
+  const ok = await api("POST", "/api/ai/propose", { request: $("ai-request").value.trim() }, "ai-error");
+  if (ok) $("ai-request").value = "";
+}
+$("btn-ai-ask").onclick = askAi;
+$("ai-request").addEventListener("keydown", (e) => { if (e.key === "Enter" && !$("btn-ai-ask").disabled) askAi(); });
 
 async function loadDecisions() {
   const rows = await (await fetch("/api/decisions?limit=8")).json();
@@ -474,21 +561,6 @@ async function loadDecisions() {
           `${v(d.applied_concentration_pct, "%")} / ${v(d.applied_temp_c, "°C")} / ${v(d.applied_wash_time_min, "분")}`}</td>
       </tr>`).join("");
 }
-
-$("btn-approve").onclick = async () => {
-  app.approving = true;
-  renderRecommendation();
-  const ok = await api("POST", "/api/recommendation/approve", null, "rec-error");
-  if (!ok) { app.approving = false; renderRecommendation(); return; }
-  // 10초 안에 장치 응답이 없으면 버튼을 다시 풀어 준다 (장치가 꺼져 있는 경우 등)
-  setTimeout(() => {
-    if (app.approving) {
-      app.approving = false;
-      renderRecommendation();
-      showToast("장치 응답이 없습니다. 장치 연결 상태를 확인하세요.", "bad");
-    }
-  }, 10000);
-};
 
 // 화면 위쪽에 잠깐 나타나는 알림 (브라우저 팝업 대신 사용)
 let toastTimer = null;
@@ -513,7 +585,7 @@ async function loadBatchHistory() {
   const rows = await (await fetch("/api/history")).json();
   const n = (x, d, unit = "") => (x == null ? "-" : Number(x).toFixed(d) + unit);
   $("history-list").innerHTML = rows.length === 0
-    ? `<tr><td colspan="11">종료된 배치가 없습니다</td></tr>`
+    ? `<tr><td colspan="12">종료된 배치가 없습니다</td></tr>`
     : rows.map((r) => `<tr>
         <td>${r.batch_id}${r.note ? `<div class="hint" style="margin:0">${r.note}</div>` : ""}</td>
         <td>${fmtTime(r.ended_at)}</td>
@@ -526,11 +598,39 @@ async function loadBatchHistory() {
         <td>${n(r.avg_turbidity_ntu, 1)} / ${n(r.max_turbidity_ntu, 1)}</td>
         <td>${fmtDuration(r.pump_on_s)}</td>
         <td>${fmtDuration(r.heater_on_s)}</td>
+        <td>${r.inspected ? `<b>${r.defect_flake_pct}%</b>` : `<span class="hint">미검사</span>`}</td>
         <td>${r.samples == null ? `<button data-sum="${r.batch_id}">요약 계산</button>` : ""}</td>
       </tr>`).join("");
   $("history-list").querySelectorAll("[data-sum]").forEach((b) =>
     (b.onclick = async () => { await api("POST", `/api/batches/${b.dataset.sum}/summary`); loadBatchHistory(); }));
 }
+
+// 샘플링 검사 결과: 내보낸 CSV의 '검사 여부'·'불량 플레이크 비율(%)' 열을 채워서 올린다
+$("btn-inspect-upload").onclick = () => $("inspect-file").click();
+$("inspect-file").onchange = async () => {
+  const input = $("inspect-file");
+  const errEl = $("inspect-error");
+  if (!input.files.length) return;
+  errEl.replaceChildren();
+  const form = new FormData();
+  form.append("file", input.files[0]);
+  try {
+    const res = await fetch("/api/history/inspections", { method: "POST", body: form });
+    const data = await res.json();
+    if (!res.ok) {
+      // 오류가 여러 줄일 수 있으므로 한 줄씩 표시 (CSV 칸 내용이 들어 있으므로 textContent로)
+      errEl.replaceChildren(...[].concat(data.detail).map((d) =>
+        Object.assign(document.createElement("div"), { textContent: d.msg || d })));
+      return;
+    }
+    showToast(data.updated ? `검사 결과 ${data.updated}건을 저장했습니다` : "바뀐 검사 결과가 없습니다");
+    loadBatchHistory();
+  } catch (e) {
+    errEl.textContent = "올리지 못했습니다: " + e.message;
+  } finally {
+    input.value = ""; // 같은 파일을 고쳐서 다시 골라도 올라가도록
+  }
+};
 
 // ---------------- 설정 ----------------
 function fillSettings(r) {
@@ -598,6 +698,7 @@ function renderAll() {
   renderSensor();
   renderSpeed();
   renderRecommendation();
+  renderAi();
   renderDevice();
   renderAlerts();
   renderControl();
@@ -639,6 +740,7 @@ function connect() {
         app.lastSetpoint = msg.data.last_setpoint;
         app.batch = msg.data.batch;
         app.recommendation = msg.data.recommendation;
+        app.ai = msg.data.ai;
         loadBatches();
         loadDecisions();
         loadBatchHistory();
@@ -655,6 +757,13 @@ function connect() {
       case "recommendation":
         app.recommendation = msg.data;
         break;
+      case "ai": {
+        const before = app.ai;
+        app.ai = msg.data;
+        if (msg.data && msg.data.status === "ready" && !(before && before.proposal_id === msg.data.proposal_id && before.status === "ready"))
+          showToast("AI 세척 조건 제안이 도착했습니다");
+        break;
+      }
       case "decision":
         loadDecisions();
         break;
@@ -668,7 +777,6 @@ function connect() {
         if (msg.data.result === "적용됨") {
           showToast(`장치에 적용되었습니다: 농도 ${msg.data.target_concentration_pct}% · ${msg.data.target_temp_c}°C · ${msg.data.wash_time_min}분`);
         } else if (msg.data.result === "거부됨") {
-          app.approving = false;
           showToast("장치가 목표값을 거부했습니다: " + msg.data.result_message, "bad");
         }
         break;

@@ -71,7 +71,7 @@
         </div>
         <div class="table-wrap">
           <table class="list">
-            <thead><tr><th>배치</th><th>상태</th><th>메모</th><th>오염/비오염</th><th>오염 비율</th><th>제안 등급</th><th>확정 등급</th><th>시작</th><th>종료</th><th></th></tr></thead>
+            <thead><tr><th>배치</th><th>상태</th><th>메모</th><th>오염/비오염</th><th>오염 비율</th><th>제안 등급</th><th>확정 등급</th><th>시작</th><th>종료</th></tr></thead>
             <tbody id="batch-list"></tbody>
           </table>
         </div>
@@ -80,11 +80,24 @@
     <!-- 세척 제어 -->
     <section id="tab-control" class="page">
       <div class="panel">
-        <h2>추천 조치</h2>
+        <h2>AI 세척 조건 제안</h2>
+        <div id="ai-box"></div>
+        <div class="btn-row">
+          <button id="btn-ai-approve" class="primary">승인하여 적용</button>
+          <button id="btn-ai-edit">고쳐서 보내기</button>
+        </div>
+        <div class="ai-ask">
+          <input id="ai-request" type="text" maxlength="500" placeholder="요청 (선택, 예: 기름 묻은 병이 많음, 약품은 아끼고 싶음)">
+          <button id="btn-ai-ask">다시 제안 받기</button>
+        </div>
+        <div id="ai-error" class="error"></div>
+      </div>
+
+      <div class="panel">
+        <h2>점검 항목</h2>
         <div id="rec-head" class="hint"></div>
         <ul id="rec-items" class="rec-list"></ul>
         <div class="btn-row">
-          <button id="btn-approve" class="primary">추천 승인 (레시피 목표값 전송)</button>
           <button id="btn-water">세척수 교체 지시</button>
         </div>
         <div id="rec-error" class="error"></div>
@@ -125,7 +138,7 @@
         <h2>최근 결정 이력</h2>
         <div class="table-wrap">
           <table class="list">
-            <thead><tr><th>시각</th><th>배치</th><th>등급</th><th>당시 추천</th><th>결정</th><th>보낸 값 (농도/온도/시간)</th></tr></thead>
+            <thead><tr><th>시각</th><th>배치</th><th>등급</th><th>당시 AI 제안</th><th>결정</th><th>보낸 값 (농도/온도/시간)</th></tr></thead>
             <tbody id="decision-list"></tbody>
           </table>
         </div>
@@ -135,13 +148,18 @@
     <section id="tab-history" class="page">
       <div class="panel">
         <h2>배치 이력</h2>
-        <div class="btn-row" style="margin:0 0 12px"><a class="button primary" href="/api/history.csv">CSV 내보내기</a></div>
+        <div class="btn-row" style="margin:0 0 12px">
+          <a class="button primary" href="/api/history.csv">CSV 내보내기</a>
+          <button id="btn-inspect-upload">검사 결과 CSV 올리기</button>
+          <input type="file" id="inspect-file" accept=".csv,text/csv" hidden>
+        </div>
+        <div id="inspect-error" class="error" style="margin:0 0 12px"></div>
         <div class="table-wrap">
           <table class="list">
             <thead><tr>
               <th>배치</th><th>종료</th><th>오염 비율</th><th>등급(제안→확정)</th>
               <th>적용 조건</th><th>평균 농도</th><th>평균 온도</th><th>탁도 평균/최대</th>
-              <th>약품 투입</th><th>히터 가동</th><th></th>
+              <th>약품 투입</th><th>히터 가동</th><th>불량 플레이크</th><th></th>
             </tr></thead>
             <tbody id="history-list"></tbody>
           </table>

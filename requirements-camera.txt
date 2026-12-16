@@ -1,0 +1,8 @@
+# device/camera_client.py (camera judgment program)
+# Comments stay ASCII: pip reads this file with the Windows locale encoding (cp949).
+openvino
+opencv-python
+numpy
+paho-mqtt>=2.0
+python-dotenv
+# Intel RealSense only: pip install pyrealsense2
