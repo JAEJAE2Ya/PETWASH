@@ -50,7 +50,7 @@
       <div class="cards">
         <div class="card"><div class="label">진행 중 배치</div><div class="value" id="v-batch">-</div><div class="sub" id="v-batch-sub"></div></div>
         <div class="card"><div class="label">장치</div><div class="value" id="v-device">-</div><div class="sub" id="v-device-msg"></div></div>
-        <div class="card"><div class="label">약품 농도</div><div class="value"><span id="v-conc">-</span> %</div><div class="sub" id="t-conc"></div></div>
+        <div class="card"><div class="label" id="conc-label">약품 농도</div><div class="value"><span id="v-conc">-</span> %</div><div class="sub" id="t-conc"></div></div>
         <div class="card"><div class="label">온도</div><div class="value"><span id="v-temp">-</span> °C</div><div class="sub" id="t-temp"></div></div>
         <div class="card"><div class="label">탁도</div><div class="value"><span id="v-turb">-</span> <span id="turb-unit">NTU</span></div><div class="sub" id="t-turb"></div></div>
         <div class="card"><div class="label">수위</div><div class="value"><span id="v-level">-</span> %</div><div class="sub" id="v-distance"></div></div>
@@ -62,6 +62,17 @@
         <div class="chart-box"><h3 id="chart-conc-title">약품 농도 (%)</h3><canvas id="c-conc"></canvas></div>
         <div class="chart-box"><h3>온도 (°C)</h3><canvas id="c-temp"></canvas></div>
         <div class="chart-box"><h3 id="chart-turb-title">탁도 (NTU)</h3><canvas id="c-turb"></canvas></div>
+        <div class="chart-box" id="level-chart-box" hidden><h3>초음파 수위 (%)</h3><canvas id="c-level"></canvas></div>
+      </div>
+      <div class="panel" id="tank-dosing-panel" hidden>
+        <h2>수조 A 약품 투입 기록</h2>
+        <label>최대 수위 부피 (mL) <input id="tank-full-ml" type="number" min="0.01" step="any"></label>
+        <label>1회 투입량 (mL) <input id="tank-dose-ml" type="number" min="0.01" step="any"></label>
+        <button id="tank-dosing-save">보정값 저장</button>
+        <button id="tank-dosing-add">약품 1회 투입 기록</button>
+        <button id="tank-dosing-reset">물 교체 후 기록 초기화</button>
+        <p id="tank-dosing-info"></p>
+        <p id="tank-dosing-error" role="alert"></p>
       </div>
     </section>
 

@@ -108,6 +108,7 @@ main { flex: 1; width: 100%; max-width: 1300px; margin: 0 auto; padding: 18px 16
 /* 그래프 */
 .charts { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 12px; }
 .chart-box { padding: 10px 12px; height: 290px; display: flex; flex-direction: column; }
+.chart-box[hidden] { display: none; }
 .chart-box h3 { margin: 0 0 6px; font-size: 15px; font-weight: normal; color: var(--blue); }
 .chart-box canvas { flex: 1; min-height: 0; }
 

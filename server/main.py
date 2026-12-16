@@ -97,7 +97,10 @@ def on_mqtt_message(topic: str, payload: dict):
                 state["tank_readings"][key] = reading
             influx.write_tank_sensor(reading)
             if is_latest:
-                push({"type": "tank_sensor", "data": reading})
+                message = {"type": "tank_sensor", "data": reading}
+                if key == "real:A":
+                    message["dosing"] = tank_a_concentration()
+                push(message)
             return
         now = time.time()
         if last_sensor_real is not None:
@@ -487,6 +490,7 @@ def snapshot() -> dict:
     return {
         **state,
         "tank_readings": state["tank_readings"].copy(),
+        "dosing": tank_a_concentration(),
         "mqtt_connected": mqtt_bridge.connected,
         "influx_error": influx.last_error,
         "recipes": config.load_recipes(),
@@ -496,6 +500,40 @@ def snapshot() -> dict:
 @app.get("/api/state")
 def get_state():
     return snapshot()
+
+
+def tank_a_concentration():
+    dosing = db.tank_a_dosing()
+    if dosing is None:
+        return None
+    reading = state["tank_readings"].get("real:A")
+    volume_ml = None
+    if reading and reading["level_pct"] is not None:
+        age = time.time() - datetime.fromisoformat(reading["ts"]).timestamp()
+        if 0 <= age < config.HEARTBEAT_TIMEOUT_S:
+            volume_ml = dosing["full_volume_ml"] * reading["level_pct"] / 100
+    percentage = None
+    if volume_ml and dosing["dosed_ml"] <= volume_ml:
+        percentage = round(100 * dosing["dosed_ml"] / volume_ml, 2)
+    return {**dosing, "volume_ml": volume_ml, "estimated_pct": percentage}
+
+
+class TankADosingConfig(BaseModel):
+    full_volume_ml: float = Field(gt=0, allow_inf_nan=False)
+    dose_ml: float = Field(gt=0, allow_inf_nan=False)
+
+
+@app.put("/api/tank-a/dosing")
+def set_tank_a_dosing(body: TankADosingConfig):
+    db.configure_tank_a_dosing(body.full_volume_ml, body.dose_ml)
+    return tank_a_concentration()
+
+
+@app.post("/api/tank-a/dosing/{action}")
+def record_tank_a_dose(action: Literal["add", "reset"]):
+    if not db.update_tank_a_dose(reset=action == "reset"):
+        raise HTTPException(409, "먼저 최대 수위 부피와 1회 투입량을 저장하세요.")
+    return tank_a_concentration()
 
 
 @app.get("/api/sensor/history")
