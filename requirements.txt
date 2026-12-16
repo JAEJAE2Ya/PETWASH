@@ -6,3 +6,4 @@ influxdb3-python
 python-dotenv
 pyyaml
 python-multipart
+anthropic>=2.21

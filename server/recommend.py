@@ -1,7 +1,8 @@
-"""규칙 기반 세척 조건 추천
+"""규칙 기반 점검 항목 (세척 중 상태 확인)
 
-입력: 배치 등급의 목표 레시피 + 최근 센서 값 (+ 세척 중 농도 감소 속도)
-출력: 조치 목록. 각 조치에는 근거 문장이 붙는다. 추천은 자동 적용하지 않는다.
+입력: 장치가 적용 중인 목표값 + 최근 센서 값 (+ 세척 중 농도 감소 속도, 확정 등급의 기대 감소 속도)
+출력: 점검 항목 목록. 각 항목에는 근거 문장이 붙는다.
+목표값 자체는 AI가 제안하고(ai.py) 작업자가 승인한다. 여기서는 목표값을 정하지 않는다.
 """
 from collections import deque
 
@@ -55,58 +56,45 @@ def _item(kind: str, level: str, action: str, reason: str) -> dict:
 
 
 def recommend(grade: int, recipes: dict, sensor: dict | None, decay: tuple | None,
-              applied: bool = False) -> dict:
-    """applied=True 이면 장치가 이미 이 레시피 목표값으로 제어 중이므로,
-    "필요" 대신 장치가 지금 하고 있는 일(가열 중, 투입 중)로 표시한다."""
+              target: dict | None) -> dict:
+    """target: 장치가 이 배치에 적용 중인 목표값 (target_concentration_pct, target_temp_c, wash_time_min).
+    없으면(아직 승인 전) 농도·온도는 비교하지 않고 탁도만 본다.
+    장치가 목표값을 향해 스스로 제어하므로, 목표와 다르면 "필요" 대신 장치가 하는 일(가열 중, 투입 중)로 표시한다."""
     recipe = recipes["grades"][grade]
     tol = recipes["tolerance"]
-    target = {
-        "target_concentration_pct": recipe["concentration_pct"],
-        "target_temp_c": recipe["temp_c"],
-        "wash_time_min": recipe["wash_time_min"],
-    }
-    result = {"available": True, "grade": grade, "grade_name": recipe["name"], "target": target,
-              "applied": applied, "items": []}
+    result = {"available": True, "grade": grade, "grade_name": recipe["name"], "target": target, "items": []}
     if sensor is None:
         result["items"].append(_item("sensor", "alert", "센서 값 없음", "장치에서 센서 값을 아직 받지 못했습니다."))
         return result
     items = result["items"]
 
-    # 1) 약품 농도
-    conc, t_conc, c_tol = sensor["concentration_pct"], recipe["concentration_pct"], tol["concentration_pct"]
-    diff = conc - t_conc
-    basis = f"현재 농도 {conc:.2f}%, 목표 {t_conc}% (허용오차 ±{c_tol}%p)"
-    if diff < -c_tol:
-        if applied:
+    if target is None:
+        items.append(_item("target", "ok", "장치에 적용된 목표값 없음 (AI 제안 승인 전)",
+                           f"현재 농도 {sensor['concentration_pct']:.2f}%, 온도 {sensor['temp_c']:.1f}°C"))
+    else:
+        # 1) 약품 농도
+        conc, t_conc, c_tol = sensor["concentration_pct"], target["target_concentration_pct"], tol["concentration_pct"]
+        diff = conc - t_conc
+        basis = f"현재 농도 {conc:.2f}%, 목표 {t_conc}% (허용오차 ±{c_tol}%p)"
+        if diff < -c_tol:
             items.append(_item("concentration", "progress", f"장치가 약품 투입 중 (목표까지 {-diff:.2f}%p)", basis))
-        else:
-            items.append(_item("concentration", "warn", f"약품 추가 필요 (약 {-diff:.2f}%p 부족)", basis + f" → {-diff:.2f}%p 낮음"))
-    elif diff > c_tol:
-        # 장치는 농도를 낮출 수 없다 (물 보충 장치 없음) → 적용 중이어도 작업자 조치가 필요할 수 있음
-        if applied:
+        elif diff > c_tol:
+            # 장치는 농도를 낮출 수 없다 (물 보충 장치 없음) → 작업자 조치가 필요할 수 있음
             items.append(_item("concentration", "warn", "농도 높음: 약품 투입 멈춤, 소모되며 내려가는 중 (빨리 낮추려면 물 보충)",
                                basis + f" → {diff:.2f}%p 높음"))
         else:
-            items.append(_item("concentration", "warn", "약품 투입 중단, 필요 시 물 보충", basis + f" → {diff:.2f}%p 높음"))
-    else:
-        items.append(_item("concentration", "ok", "농도 유지", basis + " → 허용오차 이내"))
+            items.append(_item("concentration", "ok", "농도 유지", basis + " → 허용오차 이내"))
 
-    # 2) 온도
-    temp, t_temp, t_tol = sensor["temp_c"], recipe["temp_c"], tol["temp_c"]
-    diff = temp - t_temp
-    basis = f"현재 온도 {temp:.1f}°C, 목표 {t_temp}°C (허용오차 ±{t_tol}°C)"
-    if diff < -t_tol:
-        if applied:
+        # 2) 온도
+        temp, t_temp, t_tol = sensor["temp_c"], target["target_temp_c"], tol["temp_c"]
+        diff = temp - t_temp
+        basis = f"현재 온도 {temp:.1f}°C, 목표 {t_temp}°C (허용오차 ±{t_tol}°C)"
+        if diff < -t_tol:
             items.append(_item("temp", "progress", f"장치가 히터 가동 중 (목표까지 {-diff:.1f}°C)", basis))
-        else:
-            items.append(_item("temp", "warn", f"가열 필요 (약 {-diff:.1f}°C 부족)", basis + f" → {-diff:.1f}°C 낮음"))
-    elif diff > t_tol:
-        if applied:
+        elif diff > t_tol:
             items.append(_item("temp", "progress", f"히터 꺼짐, 식는 중 (목표보다 {diff:.1f}°C 높음)", basis))
         else:
-            items.append(_item("temp", "warn", "가열 중단, 자연 냉각 대기", basis + f" → {diff:.1f}°C 높음"))
-    else:
-        items.append(_item("temp", "ok", "온도 유지", basis + " → 허용오차 이내"))
+            items.append(_item("temp", "ok", "온도 유지", basis + " → 허용오차 이내"))
 
     # 3) 탁도
     turb, limit = sensor["turbidity_ntu"], recipes["turbidity_limit_ntu"]
@@ -126,8 +114,7 @@ def recommend(grade: int, recipes: dict, sensor: dict | None, decay: tuple | Non
         basis = (f"최근 {minutes:.1f}분간 농도 감소 속도 {rate:.3f}%p/분, "
                  f"등급 {grade} 기대치 {expected}%p/분의 {rate / expected:.1f}배 (기준 {factor}배)")
         if rate > expected * factor:
-            action = "예상보다 오염이 심함, 등급 상향 검토" if grade < 3 else "예상보다 오염이 심함, 세척 시간 연장 검토"
-            items.append(_item("decay", "alert", action, basis))
+            items.append(_item("decay", "alert", "예상보다 오염이 심함, 세척 조건 상향 검토", basis))
         else:
             items.append(_item("decay", "ok", "약품 소모 속도 정상", basis))
     return result

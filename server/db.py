@@ -1,4 +1,4 @@
-"""SQLite 저장소 (배치, 목표값 전송 이력, 추천·승인 이력, 배치 요약, 카메라 병 판정, 학습용 사진 정보)"""
+"""SQLite 저장소 (배치·샘플링 검사 결과, 목표값 전송 이력, 작업자 결정 이력, 배치 요약, AI 제안, 카메라 병 판정, 학습용 사진 정보)"""
 import sqlite3
 
 from .config import DATA_DIR
@@ -30,19 +30,23 @@ CREATE TABLE IF NOT EXISTS batches (
     clean_n INTEGER NOT NULL DEFAULT 0,         -- 카메라 판정: 비오염 병 수
     suggested_grade INTEGER,          -- 시스템 제안 등급
     final_grade INTEGER,              -- 작업자가 확정한 등급
-    graded_at TEXT
+    graded_at TEXT,
+    -- 샘플링 검사 결과: 배치 종료 뒤 일부 배치만 검사하므로, 나중에 이력 CSV로 올려서 채운다
+    inspected INTEGER NOT NULL DEFAULT 0,  -- 검사 여부 (0: 미검사, 1: 검사함)
+    defect_flake_pct REAL,            -- 불량 플레이크 비율(%), 검사한 배치만
+    inspected_at TEXT                 -- 검사 결과를 입력한 시각
 );
 
-CREATE TABLE IF NOT EXISTS decisions (    -- 추천에 대한 작업자 결정 이력
+CREATE TABLE IF NOT EXISTS decisions (    -- 작업자 결정 이력
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     ts TEXT NOT NULL,
     batch_id TEXT,
     grade INTEGER,
-    recommended TEXT,                 -- 당시 추천 조치 요약 (조치가 필요한 항목만)
-    proposed_concentration_pct REAL,  -- 추천 목표값
+    recommended TEXT,                 -- 당시 AI 제안 요약 (예전 기록은 규칙 추천 조치 요약)
+    proposed_concentration_pct REAL,  -- 당시 AI 제안 값 (예전 기록은 등급 레시피 값)
     proposed_temp_c REAL,
     proposed_wash_time_min REAL,
-    decision TEXT NOT NULL,           -- 추천 승인 / 수동 수정 / 세척수 교체 지시
+    decision TEXT NOT NULL,           -- AI 제안 승인 / AI 제안 수정 후 전송 / 수동 수정 / 세척수 교체 지시 (예전: 추천 승인)
     applied_concentration_pct REAL,   -- 실제로 보낸 목표값
     applied_temp_c REAL,
     applied_wash_time_min REAL
@@ -96,6 +100,28 @@ CREATE TABLE IF NOT EXISTS images (       -- 학습용 사진: 파일은 data/im
 );
 CREATE INDEX IF NOT EXISTS idx_images_batch ON images(batch_id);
 CREATE INDEX IF NOT EXISTS idx_images_reason ON images(reason);
+
+CREATE TABLE IF NOT EXISTS ai_proposals (  -- AI 세척 조건 제안 1번 = 1행. 나중에 검사 결과와 비교하려고 승인 여부까지 남긴다
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    requested_at TEXT NOT NULL,
+    batch_id TEXT,
+    trigger TEXT NOT NULL,            -- 등급 확정 / 경고: (경고 내용) / 작업자 요청
+    request_text TEXT,                -- 작업자가 적은 요청 문장
+    status TEXT NOT NULL,             -- 요청 중 / 제안됨 / 한계 밖 / 오류 / 승인 / 수정 후 전송 / 대체됨 / 미사용
+    model TEXT,                       -- 실제로 답한 모델
+    target_concentration_pct REAL,    -- 제안 값 (화면 단위로 반올림한 값)
+    target_temp_c REAL,
+    wash_time_min REAL,
+    summary TEXT,                     -- 한 줄 요약
+    response_json TEXT,               -- AI 응답 전체 (근거, 참고 배치, 예상, 주의점, 세척수 교체 권장)
+    context_json TEXT,                -- AI에게 보낸 자료
+    error TEXT,
+    latency_s REAL,
+    input_tokens INTEGER,
+    output_tokens INTEGER,
+    decided_at TEXT                   -- 승인 / 수정 후 전송한 시각
+);
+CREATE INDEX IF NOT EXISTS idx_ai_batch ON ai_proposals(batch_id);
 """
 
 BOTTLE_COLUMNS = ("bottle_id", "ts", "batch_id", "label", "confidence", "clean_score", "contaminated_score",
@@ -111,10 +137,26 @@ def connect() -> sqlite3.Connection:
     return conn
 
 
+# 나중에 추가한 칸. 예전에 만든 petwash.db에는 CREATE TABLE IF NOT EXISTS가 칸을 더해 주지 않으므로
+# 서버가 시작할 때 없는 칸만 추가한다 (정의는 위 SCHEMA와 같아야 함)
+ADDED_COLUMNS = {
+    "batches": [
+        ("inspected", "INTEGER NOT NULL DEFAULT 0"),
+        ("defect_flake_pct", "REAL"),
+        ("inspected_at", "TEXT"),
+    ],
+}
+
+
 def init_db():
     DATA_DIR.mkdir(exist_ok=True)
     with connect() as conn:
         conn.executescript(SCHEMA)
+        for table, columns in ADDED_COLUMNS.items():
+            have = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}
+            for name, decl in columns:
+                if name not in have:
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
 
 
 def insert_setpoint(sp: dict) -> int:
@@ -215,6 +257,44 @@ def save_summary(summary: dict):
         conn.execute(f"INSERT OR REPLACE INTO batch_summaries ({cols}) VALUES ({marks})", tuple(summary.values()))
 
 
+def batches_by_id() -> dict[str, dict]:
+    """모든 배치의 상태와 검사 결과 (검사 결과 CSV를 확인할 때 사용)"""
+    with connect() as conn:
+        rows = conn.execute("SELECT batch_id, status, inspected, defect_flake_pct FROM batches").fetchall()
+    return {r["batch_id"]: dict(r) for r in rows}
+
+
+def set_inspections(changes: list[dict], at: str) -> int:
+    """검사 결과를 한 번에 기록한다 (중간에 실패하면 모두 취소).
+    changes: batch_id, inspected(0/1), defect_flake_pct. 값이 그대로인 배치는 입력 시각도 바꾸지 않는다.
+    실제로 바뀐 배치 수를 돌려준다."""
+    n = 0
+    with connect() as conn:
+        for c in changes:
+            cur = conn.execute(
+                "UPDATE batches SET inspected = ?, defect_flake_pct = ?, inspected_at = ? "
+                "WHERE batch_id = ? AND (inspected IS NOT ? OR defect_flake_pct IS NOT ?)",
+                (c["inspected"], c["defect_flake_pct"], at if c["inspected"] else None,
+                 c["batch_id"], c["inspected"], c["defect_flake_pct"]))
+            n += cur.rowcount
+    return n
+
+
+def inspected_history(limit: int = 100) -> list[dict]:
+    """샘플링 검사 결과가 있는 종료 배치 + 세척 요약 (AI에게 보내는 지난 자료, 최근 순)"""
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT b.*, s.*, b.batch_id AS batch_id FROM batches b "
+            "LEFT JOIN batch_summaries s ON s.batch_id = b.batch_id "
+            "WHERE b.status = '종료' AND b.inspected = 1 ORDER BY b.ended_at DESC LIMIT ?", (limit,)).fetchall()
+    return [dict(r) for r in rows]
+
+
+def count_uninspected() -> int:
+    with connect() as conn:
+        return conn.execute("SELECT COUNT(*) FROM batches WHERE status = '종료' AND inspected = 0").fetchone()[0]
+
+
 def history(limit: int = 200) -> list[dict]:
     """종료된 배치 + 요약 (요약이 없으면 요약 칸은 비어 있음)"""
     with connect() as conn:
@@ -249,6 +329,53 @@ def list_bottles(limit: int = 50, batch_id: str | None = None) -> list[dict]:
                                 (batch_id, limit)).fetchall()
         else:
             rows = conn.execute("SELECT * FROM bottles ORDER BY ts DESC LIMIT ?", (limit,)).fetchall()
+    return [dict(r) for r in rows]
+
+
+# ---------------- AI 제안 ----------------
+
+def insert_ai_proposal(row: dict) -> int:
+    cols = ", ".join(row.keys())
+    marks = ", ".join("?" for _ in row)
+    with connect() as conn:
+        return conn.execute(f"INSERT INTO ai_proposals ({cols}) VALUES ({marks})", tuple(row.values())).lastrowid
+
+
+def update_ai_proposal(proposal_id: int, **fields):
+    cols = ", ".join(f"{k} = ?" for k in fields)
+    with connect() as conn:
+        conn.execute(f"UPDATE ai_proposals SET {cols} WHERE id = ?", (*fields.values(), proposal_id))
+
+
+def set_ai_status(batch_id: str, from_status: tuple[str, ...], to_status: str):
+    """배치의 제안 중 from_status 상태인 것을 to_status로 (예: 새 제안이 오면 이전 제안은 대체됨)"""
+    marks = ", ".join("?" for _ in from_status)
+    with connect() as conn:
+        conn.execute(f"UPDATE ai_proposals SET status = ? WHERE batch_id = ? AND status IN ({marks})",
+                     (to_status, batch_id, *from_status))
+
+
+def fail_unfinished_ai_proposals():
+    """서버가 AI 응답을 기다리다 꺼졌으면 그 요청은 오류로 남긴다 (서버 시작 시)"""
+    with connect() as conn:
+        conn.execute("UPDATE ai_proposals SET status = '오류', error = '서버가 다시 시작되어 응답을 받지 못했습니다' "
+                     "WHERE status = '요청 중'")
+
+
+def latest_ai_proposal(batch_id: str) -> dict | None:
+    with connect() as conn:
+        row = conn.execute("SELECT * FROM ai_proposals WHERE batch_id = ? ORDER BY id DESC LIMIT 1",
+                           (batch_id,)).fetchone()
+    return dict(row) if row else None
+
+
+def list_ai_proposals(limit: int = 50, batch_id: str | None = None) -> list[dict]:
+    with connect() as conn:
+        if batch_id:
+            rows = conn.execute("SELECT * FROM ai_proposals WHERE batch_id = ? ORDER BY id DESC LIMIT ?",
+                                (batch_id, limit)).fetchall()
+        else:
+            rows = conn.execute("SELECT * FROM ai_proposals ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
     return [dict(r) for r in rows]
 
 
