@@ -99,9 +99,29 @@ function currentTargets() {
   };
 }
 
+let lastRealChartTs = null;
+
 function addPoint(d, update = true) {
-  const t = currentTargets();
-  const values = { conc: d.concentration_pct, temp: d.temp_c, turb: d.turbidity_ntu };
+  const real = d.source === "real" && d.tank_id === "A";
+  if (real) {
+    if (d.ts === lastRealChartTs) return;
+    if (lastRealChartTs === null) {
+      $("chart-conc-title").textContent = "초음파 수위 (%)";
+      $("chart-turb-title").textContent = "상대 탁도 (%)";
+      for (const c of Object.values(charts)) {
+        c.data.labels = [];
+        c.data.datasets.forEach((ds) => (ds.data = []));
+        c.data.datasets[1].hidden = true;
+      }
+    }
+    lastRealChartTs = d.ts;
+  } else if (lastRealChartTs !== null) {
+    return;
+  }
+  const t = real ? {} : currentTargets();
+  const values = real
+    ? { conc: d.level_pct, temp: d.temp_c, turb: d.turbidity_pct }
+    : { conc: d.concentration_pct, temp: d.temp_c, turb: d.turbidity_ntu };
   for (const key of Object.keys(charts)) {
     const c = charts[key];
     c.data.labels.push(timeLabel(d.ts));
@@ -118,6 +138,7 @@ function addPoint(d, update = true) {
 async function loadHistory() {
   try {
     const rows = await (await fetch("/api/sensor/history?minutes=10")).json();
+    if (lastRealChartTs !== null) return;
     for (const c of Object.values(charts)) {
       c.data.labels = [];
       c.data.datasets.forEach((ds) => (ds.data = []));
@@ -136,6 +157,16 @@ function onOff(el, on) {
 }
 
 function renderSensor() {
+  const actual = app.tankReadings["real:A"];
+  if (actual) {
+    $("v-temp").textContent = actual.temp_c?.toFixed(2) ?? "—";
+    $("v-turb").textContent = actual.turbidity_pct?.toFixed(1) ?? "—";
+    $("turb-unit").textContent = "% (상대)";
+    $("v-level").textContent = actual.level_pct?.toFixed(1) ?? "—";
+    $("v-distance").textContent = actual.distance_cm == null ? "" : `수면 거리 ${actual.distance_cm.toFixed(2)} cm`;
+    $("v-conc").textContent = "—";
+    return;
+  }
   const d = app.sensor;
   if (!d) return;
   $("v-conc").textContent = d.concentration_pct.toFixed(2);
@@ -157,7 +188,7 @@ function renderDevice() {
   const t = currentTargets();
   $("t-conc").textContent = t.conc != null ? `목표 ${t.conc}%` : "목표 없음";
   $("t-temp").textContent = t.temp != null ? `목표 ${t.temp}°C` : "목표 없음";
-  $("t-turb").textContent = t.turb != null ? `교체 기준 ${t.turb} NTU` : "";
+  $("t-turb").textContent = !app.tankReadings["real:A"] && t.turb != null ? `교체 기준 ${t.turb} NTU` : "";
 
   if (realTankOnline()) {
     $("v-device").textContent = "수조 A 연결됨";
@@ -194,7 +225,8 @@ function renderAlerts() {
     // 추천 중 "주의(alert)" 항목은 대시보드에도 경고로 띄운다 (탁도 초과, 등급 상향 검토 등)
     const r = app.recommendation;
     if (r && r.available)
-      r.items.filter((i) => i.level === "alert").forEach((i) => list.push(["warn", `${i.action} — ${i.reason}`]));
+      r.items.filter((i) => i.level === "alert" && !(i.kind === "sensor" && realTankOnline()))
+        .forEach((i) => list.push(["warn", `${i.action} — ${i.reason}`]));
     else if (app.sensor && app.recipes && app.sensor.turbidity_ntu > app.recipes.turbidity_limit_ntu)
       list.push(["warn", `탁도 ${app.sensor.turbidity_ntu.toFixed(1)} NTU: 교체 기준(${app.recipes.turbidity_limit_ntu}) 초과`]);
   }
@@ -771,6 +803,7 @@ function connect() {
         app.recipes = msg.data.recipes;
         app.sensor = msg.data.sensor;
         app.tankReadings = msg.data.tank_readings ?? {};
+        if (app.tankReadings["real:A"]) addPoint(app.tankReadings["real:A"]);
         app.deviceStatus = msg.data.device_status;
         app.deviceOnline = msg.data.device_online;
         app.mqttConnected = msg.data.mqtt_connected;
@@ -824,6 +857,7 @@ function connect() {
         break;
       case "tank_sensor":
         app.tankReadings[msg.data.source + ":" + msg.data.tank_id] = msg.data;
+        if (msg.data.source === "real" && msg.data.tank_id === "A") addPoint(msg.data);
         break;
       case "device_status":
         app.deviceStatus = msg.data;
