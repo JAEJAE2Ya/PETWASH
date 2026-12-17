@@ -23,7 +23,7 @@ YOLOv7 모델(OpenVINO .xml, Colab 노트북 train_yolov7_pet.ipynb 가 만든 e
   .\\.venv\\Scripts\\python.exe -m device.camera_client --model <모델 경로>\\yolov7_tiny_pet.xml --source 0
     --source  : 0, 1, ... (카메라 번호) / realsense (Intel RealSense 컬러, pyrealsense2 필요)
                 / 영상 파일 / 사진 폴더 또는 *.jpg 패턴 (시험용, 파일 이름 끝의 숫자 순서로 읽음)
-    --line    : 판정선. y:0.5 = 화면 높이 50% 위치의 가로선 (병이 위↔아래로 지나갈 때), x:0.5 = 세로선
+    --line    : 판정선. x:0.5 = 화면 가로 50% 위치의 세로선 (기본값, 병이 좌↔우로 지나갈 때), y:0.5 = 가로선
     --device  : GPU / CPU / NPU / AUTO (생략하면 GPU, 없으면 CPU)
     --no-show : 화면 없이 실행. 화면이 있으면 q 또는 Esc 로 종료
   .env 의 CAMERA_MODEL(모델 경로), SERVER_URL, MQTT_HOST, MQTT_PORT 를 기본값으로 쓴다.
@@ -819,7 +819,7 @@ def main():
     ap.add_argument("--device", help="CPU / GPU / NPU / AUTO (생략하면 GPU, 없으면 CPU)")
     ap.add_argument("--conf", type=float, default=0.35, help="검출 점수 기준")
     ap.add_argument("--iou", type=float, default=0.45, help="NMS IoU 기준")
-    ap.add_argument("--line", type=parse_line, default="y:0.5", help="판정선 (y:0.5 = 높이 50%% 가로선, x:0.5 = 세로선)")
+    ap.add_argument("--line", type=parse_line, default="x:0.5", help="판정선 (x:0.5 = 가로 50%% 위치 세로선, y:0.5 = 가로선)")
     ap.add_argument("--save-interval", type=float, default=5.0, help="주기 사진 간격(초)")
     ap.add_argument("--low-conf", type=float, default=0.6, help="헷갈림 기준 1: 평균 점수가 이보다 낮으면")
     ap.add_argument("--flip-ratio", type=float, default=0.3, help="헷갈림 기준 2: 적은 쪽 판정 프레임 비율이 이 이상이면")
