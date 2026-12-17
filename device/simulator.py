@@ -50,7 +50,8 @@ def now_iso() -> str:
 
 class Simulator:
     def __init__(self, real_camera: bool = False):
-        self.real_camera = real_camera  # True: 가짜 판정 대신 실제 카메라 판정을 받아 쓴다
+        self.real_camera = real_camera  # 서버가 판정 방식을 알려 주지 않을 때의 기본값 (True: 실제 카메라)
+        self.batch_real = False  # 진행 중 배치가 실제 카메라 판정을 쓰는지 (배치 시작 때 서버가 정함)
         self.camera_counts = {"contaminated": 0, "clean": 0}  # 실제 카메라 모드: 진행 중 배치의 판정 집계
         self.seen_bottles: set[str] = set()  # 실제 카메라 모드: 같은 병이 두 번 와도 한 번만 센다
         self.tank = SimulatedWashTank()
@@ -77,10 +78,8 @@ class Simulator:
             log.error("MQTT 연결 실패: %s", reason_code)
             return
         log.info("MQTT 연결됨")
-        topics = [(TOPIC_SETPOINT, 1), (TOPIC_BATCH, 1), (TOPIC_SIM, 1)]
-        if self.real_camera:
-            topics.append((TOPIC_CAMERA, 1))
-        client.subscribe(topics)
+        # 실제 카메라 배치에서 판정을 받아 쓰려고 카메라 토픽도 항상 구독한다
+        client.subscribe([(TOPIC_SETPOINT, 1), (TOPIC_BATCH, 1), (TOPIC_SIM, 1), (TOPIC_CAMERA, 1)])
 
     def _on_message(self, client, userdata, msg):
         try:
@@ -102,7 +101,8 @@ class Simulator:
         elif topic == TOPIC_BATCH:
             action = msg.get("action")
             if action == "start":
-                self.start_batch(msg["batch_id"])
+                camera = msg.get("camera")
+                self.start_batch(msg["batch_id"], camera == "real" if camera else self.real_camera)
             elif action == "stop":
                 self.ctrl.stop("배치 종료")
                 self.batch_id = None
@@ -117,7 +117,7 @@ class Simulator:
                 self.speed = speed
                 log.info("시연용 배속: x%d", speed)
                 self.publish_status()
-        elif topic == TOPIC_CAMERA and self.real_camera:
+        elif topic == TOPIC_CAMERA and self.batch_real and msg.get("bottle_id"):
             self.count_real_bottle(msg)
 
     def count_real_bottle(self, msg: dict):
@@ -133,8 +133,9 @@ class Simulator:
         self.camera_counts[key] += 1
         self.tank.hidden_ratio = self.camera_counts["contaminated"] / sum(self.camera_counts.values())
 
-    def start_batch(self, batch_id):
-        if self.real_camera:
+    def start_batch(self, batch_id, real: bool):
+        self.batch_real = real
+        if real:
             # 병 판정은 실제 카메라가 보낸다. 오염 비율은 판정이 들어올 때마다 다시 계산
             self.batch_id = batch_id
             self.camera_counts = {"contaminated": 0, "clean": 0}
@@ -241,8 +242,7 @@ class Simulator:
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description="PETWASH 가짜 장치(시뮬레이터)")
     ap.add_argument("--real-camera", action="store_true",
-                    help="가짜 카메라 판정을 끄고, 실제 카메라(device/camera_client.py)의 판정을 받아 쓴다")
+                    help="서버가 판정 방식을 알려 주지 않을 때 실제 카메라 판정을 쓴다 "
+                         "(보통은 웹 화면의 시뮬레이션/실측 탭에 따라 배치마다 정해진다)")
     args = ap.parse_args()
-    if args.real_camera:
-        log.info("실제 카메라 모드: 가짜 카메라 판정을 보내지 않습니다")
     Simulator(real_camera=args.real_camera).run()

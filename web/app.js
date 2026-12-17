@@ -48,7 +48,7 @@ setInterval(tickClock, 1000);
 // ---------------- 그래프 ----------------
 // 화면에 맞춘 그래프 기본값: 픽셀 글꼴, 진회색 글자, 흐린 격자
 Chart.defaults.font.family = "Malgun Gothic, sans-serif";
-Chart.defaults.font.size = 12;
+Chart.defaults.font.size = 13;
 Chart.defaults.color = "#555555";
 Chart.defaults.borderColor = "rgba(0, 0, 0, 0.1)";
 
@@ -59,7 +59,7 @@ function makeChart(canvasId, color) {
       labels: [],
       datasets: [
         { label: "측정값", data: [], borderColor: color, backgroundColor: color,
-          borderWidth: 2, pointRadius: 0, tension: 0 },
+          borderWidth: 2.5, pointRadius: 0, tension: 0 },
         { label: "목표", data: [], borderColor: "#8a8a8a", backgroundColor: "#8a8a8a", borderDash: [4, 4],
           borderWidth: 1, pointRadius: 0, spanGaps: true },
       ],
@@ -122,16 +122,14 @@ function applyMode() {
   document.querySelectorAll(".mode").forEach((b) => b.classList.toggle("active", b.dataset.mode === mode));
   const real = isReal();
   $("chart-conc-title").textContent = real ? "추정 약품 농도 (% v/v)" : "약품 농도 (%)";
-  $("chart-turb-title").textContent = real ? "상대 탁도 (%)" : "탁도 (NTU)";
   $("conc-label").textContent = real ? "추정 약품 농도" : "약품 농도";
-  $("turb-label").textContent = real ? "상대 탁도" : "탁도";
-  $("turb-unit").textContent = real ? "%" : "NTU";
   $("level-chart-box").hidden = !real;
   $("tank-dosing-panel").hidden = !real;
   $("card-pump").hidden = real;   // 실측 수조에는 펌프·가열장치가 없다
   $("card-heater").hidden = real;
   $("demo-bar").hidden = real;    // 가속은 시뮬레이터 전용
-  for (const c of Object.values(charts)) c.data.datasets[1].hidden = real; // 실측은 목표선 없음
+  // 실측은 농도·온도 목표선이 없다. 탁도는 두 모드 모두 교체 기준선을 그린다
+  for (const [key, c] of Object.entries(charts)) c.data.datasets[1].hidden = real && key !== "turb";
   for (const id of ["v-conc", "v-temp", "v-turb", "v-level"]) $(id).textContent = "-";
   $("v-distance").textContent = "";
   clearCharts();
@@ -160,9 +158,9 @@ function addPoint(d, update = true) {
     if (d.ts === lastRealChartTs) return;
     lastRealChartTs = d.ts;
   }
-  const t = real ? {} : currentTargets();
+  const t = real ? { turb: currentTargets().turb } : currentTargets();
   const values = real
-    ? { conc: tankDosing?.estimated_pct, temp: d.temp_c, turb: d.turbidity_pct, level: d.level_pct }
+    ? { conc: tankDosing?.estimated_pct, temp: d.temp_c, turb: d.turbidity_ntu, level: d.level_pct }
     : { conc: d.concentration_pct, temp: d.temp_c, turb: d.turbidity_ntu };
   for (const [key, c] of Object.entries(real ? { ...charts, level: levelChart } : charts)) {
     c.data.labels.push(timeLabel(d.ts));
@@ -206,7 +204,7 @@ function renderSensor() {
       : "실측한 최대 수위 부피와 약품 1회 투입량을 입력하세요.";
     if (!actual) return;
     $("v-temp").textContent = actual.temp_c?.toFixed(2) ?? "—";
-    $("v-turb").textContent = actual.turbidity_pct?.toFixed(1) ?? "—";
+    $("v-turb").textContent = actual.turbidity_ntu?.toFixed(1) ?? "—";
     $("v-level").textContent = actual.level_pct?.toFixed(1) ?? "—";
     $("v-distance").textContent = actual.distance_cm == null ? "" : `수면 거리 ${actual.distance_cm.toFixed(2)} cm`;
     $("v-conc").textContent = current?.estimated_pct?.toFixed(2) ?? "—";
@@ -234,7 +232,7 @@ function renderDevice() {
   const real = isReal();
   $("t-conc").textContent = real ? "" : t.conc != null ? `목표 ${t.conc}%` : "목표 없음";
   $("t-temp").textContent = real ? "" : t.temp != null ? `목표 ${t.temp}°C` : "목표 없음";
-  $("t-turb").textContent = !real && t.turb != null ? `교체 기준 ${t.turb} NTU` : "";
+  $("t-turb").textContent = t.turb != null ? `교체 기준 ${t.turb} NTU` : "";
 
   if (real) {
     const online = realTankOnline();
@@ -275,6 +273,10 @@ function renderAlerts() {
     if (app.influxError) list.push(["warn", "InfluxDB 저장 문제: " + app.influxError]);
     // 추천 중 "주의(alert)" 항목은 대시보드에도 경고로 띄운다 (탁도 초과, 등급 상향 검토 등)
     const r = app.recommendation;
+    const tank = app.tankReadings["real:A"];
+    if (isReal() && realTankOnline() && app.recipes && tank.turbidity_ntu > app.recipes.turbidity_limit_ntu) {
+      list.push(["warn", `탁도 ${tank.turbidity_ntu.toFixed(1)} NTU: 교체 기준(${app.recipes.turbidity_limit_ntu}) 초과`]);
+    }
     if (!isReal()) {
       if (r && r.available)
         r.items.filter((i) => i.level === "alert").forEach((i) => list.push(["warn", `${i.action} — ${i.reason}`]));
@@ -466,6 +468,7 @@ function renderBatch() {
           <tr><th>배치</th><td><b>${b.batch_id}</b></td></tr>
           <tr><th>메모</th><td>${b.note || "-"}</td></tr>
           <tr><th>시작 시각</th><td>${fmtTime(b.started_at)}</td></tr>
+          <tr><th>병 판정</th><td>${b.camera_source === "real" ? "실제 카메라" : "시뮬레이션"}</td></tr>
         </table>
         <div class="counts">
           <div class="count-box"><div class="n" id="b-cont">0</div><div class="l">오염 판정</div></div>
@@ -530,7 +533,8 @@ async function loadBatches() {
         <td>${b.ended_at ? fmtTime(b.ended_at) : "-"}</td>
       </tr>`).join("");
   $("batch-list").querySelectorAll("[data-start]").forEach((btn) =>
-    (btn.onclick = () => api("POST", `/api/batches/${btn.dataset.start}/start`, null, "batch-error")));
+    // 지금 고른 탭(시뮬레이션/실측)으로 병 판정 방식을 정해서 시작한다
+    (btn.onclick = () => api("POST", `/api/batches/${btn.dataset.start}/start`, { camera: mode }, "batch-error")));
 }
 
 // 카메라 판정이 0.3초마다 들어오므로 목록 새로고침은 최대 1.5초에 한 번만

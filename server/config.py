@@ -26,6 +26,10 @@ TOPIC_SIM = "petwash/control/sim"      # 서버→시뮬레이터: 시연용 배
 
 MAX_IMAGE_BYTES = 10 * 1024 * 1024  # 카메라 사진 1장 최대 크기 (1920x1080 JPEG는 보통 0.3~0.6MB)
 
+# 실측 탁도 환산: 라즈베리파이는 맑은 물을 0%로 둔 상대 탁도(%)를 보낸다.
+# 시뮬레이션과 같은 단위로 보이도록 NTU = 상대 탁도(%) × 이 값 으로 바꾼다 (표준 탁도액으로 보정하지 않은 근사값)
+TURBIDITY_NTU_PER_PCT = float(os.getenv("TURBIDITY_NTU_PER_PCT", "0.625"))  # 상대 탁도 80% = 50 NTU (교체 기준)
+
 HEARTBEAT_TIMEOUT_S = 15  # 이 시간 이상 하트비트가 없으면 "장치 연결 끊김"
 SENSOR_INTERVAL_S = 2     # 장치가 센서 값을 보내는 간격, 장치 시간 기준 (가동 시간 계산에 사용)
 

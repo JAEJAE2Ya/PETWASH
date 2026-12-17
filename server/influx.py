@@ -45,7 +45,7 @@ class InfluxStore:
         self._write(p)
 
     def write_tank_sensor(self, d: dict):
-        fields = ("temp_c", "turbidity_raw", "turbidity_pct", "level_pct", "distance_cm")
+        fields = ("temp_c", "turbidity_raw", "turbidity_pct", "turbidity_ntu", "level_pct", "distance_cm")
         if all(d.get(f) is None for f in fields):
             return
         p = (

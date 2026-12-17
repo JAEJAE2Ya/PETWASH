@@ -88,6 +88,8 @@ def on_mqtt_message(topic: str, payload: dict):
             except ValueError as exc:
                 log.warning("Invalid tank reading: %s", exc)
                 return
+            if reading.get("turbidity_pct") is not None:  # 상대 탁도(%) → NTU (시뮬레이션과 같은 단위)
+                reading["turbidity_ntu"] = round(reading["turbidity_pct"] * config.TURBIDITY_NTU_PER_PCT, 1)
             key = reading["source"] + ":" + reading["tank_id"]
             previous = state["tank_readings"].get(key)
             is_latest = previous is None or (
@@ -210,6 +212,10 @@ def count_camera_result(msg: dict):
         b = state["batch"]
         if b is None or msg.get("batch_id") != b["batch_id"]:
             return  # 진행 중 배치가 아니면 집계하지 않음 (InfluxDB에는 저장됨)
+        # 배치의 판정 방식에 맞는 판정만 센다: 실제 카메라 판정에는 bottle_id가 있고, 시뮬레이터 판정에는 없다
+        from_real_camera = bool(msg.get("bottle_id"))
+        if from_real_camera != (b.get("camera_source") == "real"):
+            return
         key = "contaminated_n" if msg.get("label") == "contaminated" else "clean_n"
         b[key] += 1
         b = batch_view(b)
@@ -741,8 +747,13 @@ def create_batch(body: BatchIn):
     return batch_view(b)
 
 
+class BatchStartIn(BaseModel):
+    camera: Literal["sim", "real"] = "sim"  # sim: 시뮬레이터 랜덤 판정 / real: 실제 카메라 판정
+
+
 @app.post("/api/batches/{batch_id}/start")
-def start_batch(batch_id: str):
+def start_batch(batch_id: str, body: BatchStartIn | None = None):
+    camera = body.camera if body else "sim"
     require_mqtt()
     with batch_lock:
         b = get_batch_or_404(batch_id)
@@ -750,11 +761,12 @@ def start_batch(batch_id: str):
             raise HTTPException(status_code=409, detail=[f"'{b['status']}' 상태의 배치는 시작할 수 없습니다"])
         if state["batch"] is not None:
             raise HTTPException(status_code=409, detail=[f"진행 중인 배치({state['batch']['batch_id']})를 먼저 종료하세요"])
-        db.update_batch(batch_id, status="진행 중", started_at=now_iso())
+        db.update_batch(batch_id, status="진행 중", started_at=now_iso(), camera_source=camera)
         set_current_batch(db.get_batch(batch_id))
-    # 장치에 배치 시작 알림 → 카메라 판정 시작
-    mqtt_bridge.publish(config.TOPIC_BATCH, {"batch_id": batch_id, "action": "start", "ts": now_iso()})
-    log.info("배치 시작: %s", batch_id)
+    # 장치에 배치 시작 알림 → 시뮬레이션 배치면 시뮬레이터가 랜덤 판정을 보낸다
+    mqtt_bridge.publish(config.TOPIC_BATCH, {"batch_id": batch_id, "action": "start", "camera": camera,
+                                             "ts": now_iso()})
+    log.info("배치 시작: %s (%s)", batch_id, "실제 카메라" if camera == "real" else "시뮬레이션")
     return state["batch"]
 
 

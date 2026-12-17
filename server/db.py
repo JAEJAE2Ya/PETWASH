@@ -152,6 +152,7 @@ ADDED_COLUMNS = {
         ("inspected", "INTEGER NOT NULL DEFAULT 0"),
         ("defect_flake_pct", "REAL"),
         ("inspected_at", "TEXT"),
+        ("camera_source", "TEXT"),  # 병 판정 방식: sim(시뮬레이터 랜덤 판정) / real(실제 카메라)
     ],
 }
 
