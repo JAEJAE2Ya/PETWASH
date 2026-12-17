@@ -4,8 +4,6 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>PETWASH</title>
-  <!-- 한글 픽셀 글꼴 Galmuri (SIL OFL). 인터넷이 없으면 윈도우 기본 돋움체로 대체 -->
-  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/galmuri@2.39.3/dist/galmuri.css">
   <link rel="stylesheet" href="style.css">
   <script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js"></script>
 </head>
@@ -33,16 +31,6 @@
     <section id="tab-dashboard" class="page active">
       <div id="alerts"></div>
 
-      <div class="panel">
-        <h2>수조 A 센서</h2>
-        <div class="table-wrap">
-          <table class="list">
-            <thead><tr><th>수조</th><th>출처</th><th>수온 (°C)</th><th>탁도</th><th>수위 (%)</th><th>측정 시각</th></tr></thead>
-            <tbody id="tank-sensor-rows"></tbody>
-          </table>
-        </div>
-      </div>
-
       <div class="demo-bar">
         <button id="btn-speed">(테스트) 10배 가속</button>
       </div>
@@ -55,7 +43,7 @@
         <div class="card"><div class="label">탁도</div><div class="value"><span id="v-turb">-</span> NTU</div><div class="sub" id="t-turb"></div></div>
         <div class="card"><div class="label">수위</div><div class="value"><span id="v-level">-</span> %</div></div>
         <div class="card"><div class="label">펌프</div><div class="value" id="v-pump">-</div></div>
-        <div class="card"><div class="label">히터</div><div class="value" id="v-heater">-</div></div>
+        <div class="card"><div class="label">가열장치</div><div class="value" id="v-heater">-</div></div>
       </div>
 
       <div class="charts">
@@ -90,15 +78,24 @@
     <!-- 세척 제어 -->
     <section id="tab-control" class="page">
       <div class="panel">
-        <h2>AI 세척 조건 제안</h2>
-        <div id="ai-box"></div>
+        <h2>세척 조건 적용</h2>
+        <div id="recipe-box"></div>
         <div class="btn-row">
-          <button id="btn-ai-approve" class="primary">승인하여 적용</button>
-          <button id="btn-ai-edit">고쳐서 보내기</button>
+          <button id="btn-recipe-approve" class="primary">적용</button>
         </div>
+        <div id="recipe-error" class="error"></div>
+      </div>
+
+      <div class="panel">
+        <h2>특이사항</h2>
         <div class="ai-ask">
-          <input id="ai-request" type="text" maxlength="500" placeholder="요청 (선택, 예: 기름 묻은 병이 많음, 약품은 아끼고 싶음)">
-          <button id="btn-ai-ask">다시 제안 받기</button>
+          <input id="ai-request" type="text" maxlength="500" placeholder="예: 기름 묻은 병이 많음">
+          <button id="btn-ai-ask">추천 받기</button>
+        </div>
+        <div id="ai-box"></div>
+        <div class="btn-row" id="ai-actions">
+          <button id="btn-ai-approve" class="primary">이 값으로 적용</button>
+          <button id="btn-ai-edit">고쳐서 보내기</button>
         </div>
         <div id="ai-error" class="error"></div>
       </div>
@@ -148,7 +145,7 @@
         <h2>최근 결정 이력</h2>
         <div class="table-wrap">
           <table class="list">
-            <thead><tr><th>시각</th><th>배치</th><th>등급</th><th>당시 AI 제안</th><th>결정</th><th>보낸 값 (농도/온도/시간)</th></tr></thead>
+            <thead><tr><th>시각</th><th>배치</th><th>등급</th><th>추천</th><th>결정</th><th>보낸 값 (농도/온도/시간)</th></tr></thead>
             <tbody id="decision-list"></tbody>
           </table>
         </div>
@@ -169,7 +166,7 @@
             <thead><tr>
               <th>배치</th><th>종료</th><th>오염 비율</th><th>등급(제안→확정)</th>
               <th>적용 조건</th><th>평균 농도</th><th>평균 온도</th><th>탁도 평균/최대</th>
-              <th>약품 투입</th><th>히터 가동</th><th>불량 플레이크</th><th></th>
+              <th>약품 투입</th><th>가열장치 가동</th><th>불량 플레이크</th><th>품질</th><th></th>
             </tr></thead>
             <tbody id="history-list"></tbody>
           </table>

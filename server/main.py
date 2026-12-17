@@ -119,6 +119,13 @@ def on_mqtt_message(topic: str, payload: dict):
         check_setpoint_result(payload)
         push({"type": "device_status", "data": payload})
         update_recommendation()  # 장치 적용 여부가 바뀌면 추천 화면도 바로 갱신
+        # 설정한 세척 시간이 끝나면 배치를 종료해서 이력으로 넘긴다
+        b = state["batch"]
+        if b and payload.get("state") == "세척 완료" and payload.get("batch_id") == b["batch_id"]:
+            try:
+                end_batch(b["batch_id"])
+            except HTTPException:
+                pass  # 이미 다른 요청이 종료함
 
 
 def now_iso() -> str:
@@ -225,7 +232,7 @@ def compute_recommendation() -> dict:
         return {"available": False, "message": "진행 중인 배치가 없습니다."}
     if b["final_grade"] is None:
         hint = f" (시스템 제안 등급: {b['suggested_grade']})" if b["suggested_grade"] is not None else ""
-        return {"available": False, "message": "배치 관리 화면에서 등급을 확정하면 AI가 세척 조건을 제안합니다." + hint}
+        return {"available": False, "message": "배치 관리 화면에서 등급을 확정하면 세척 조건을 추천합니다." + hint}
     st = state["device_status"] or {}
     if st.get("state") == "세척 완료" and st.get("batch_id") == b["batch_id"]:
         return {"available": False, "message": "설정한 세척 시간이 끝났습니다. 배치 관리에서 배치를 종료하세요."}
@@ -242,7 +249,6 @@ def compute_recommendation() -> dict:
 def update_recommendation():
     state["recommendation"] = compute_recommendation()
     push({"type": "recommendation", "data": state["recommendation"]})
-    check_ai_alerts(state["recommendation"])
 
 
 def log_decision(decision: str, applied: dict | None, ai_state: dict | None = None):
@@ -279,18 +285,13 @@ def _round(v) -> float | None:
 
 
 def build_ai_context(trigger: str, request_text: str) -> dict:
-    """AI에게 보낼 자료: 지금 배치·세척수·세척 진행 상태, 레시피·안전 한계, 검사 결과가 있는 지난 배치"""
+    """AI에게 보낼 자료: 지금 배치, 세척 중이면 적용 중인 값, 레시피·안전 한계, 검사 결과가 있는 지난 배치"""
     b = state["batch"]
-    s = state["sensor"] or {}
-    tank_a = state["tank_readings"].get("real:A")
-    if tank_a and time.time() - datetime.fromisoformat(tank_a["ts"]).timestamp() > config.HEARTBEAT_TIMEOUT_S:
-        tank_a = None
     st = state["device_status"] or {}
     rec = state["recommendation"] or {}
     recipes = config.load_recipes()
     target = rec.get("target")
     remain = st.get("remaining_s") if target else None
-    decay = decay_tracker.rate()
     past = []
     for r in db.inspected_history():
         total = r["contaminated_n"] + r["clean_n"]
@@ -302,7 +303,7 @@ def build_ai_context(trigger: str, request_text: str) -> dict:
                         "wash_time_min": r["applied_wash_time_min"]},
             "avg_concentration_pct": _round(r["avg_concentration_pct"]), "avg_temp_c": _round(r["avg_temp_c"]),
             "avg_turbidity_ntu": _round(r["avg_turbidity_ntu"]), "max_turbidity_ntu": _round(r["max_turbidity_ntu"]),
-            "defect_flake_pct": r["defect_flake_pct"],
+            "defect_flake_pct": r["defect_flake_pct"], "quality": quality_of(r["defect_flake_pct"]),
         })
     return {
         "trigger": trigger,
@@ -313,22 +314,14 @@ def build_ai_context(trigger: str, request_text: str) -> dict:
             "contamination_ratio_pct": b["ratio_pct"],
             "suggested_grade": b["suggested_grade"], "final_grade": b["final_grade"],
         },
-        "water": {k: _round(s.get(k)) for k in ("concentration_pct", "temp_c", "turbidity_ntu", "level_pct")} if s else None,
-        "tank_a_live": tank_a,
         "wash": {
-            "device_state": st.get("state"),
             "applied": target,
             "elapsed_min": round(target["wash_time_min"] - remain / 60, 1) if target and remain is not None else None,
-            "remaining_min": round(remain / 60, 1) if remain is not None else None,
-            "concentration_drop_pct_per_min": round(decay[0], 3) if decay else None,
         },
-        "alerts": [f"{i['action']} ({i['reason']})" for i in rec.get("items", []) if i["level"] in ("warn", "alert")],
-        "recipes": {g: {k: r[k] for k in ("name", "concentration_pct", "temp_c", "wash_time_min", "expected_decay_pct_per_min")}
+        "recipes": {g: {k: r[k] for k in ("name", "concentration_pct", "temp_c", "wash_time_min")}
                     for g, r in recipes["grades"].items()},
         "safety_limits": recipes["safety"],
-        "turbidity_limit_ntu": recipes["turbidity_limit_ntu"],
         "past_batches": past,
-        "past_batches_without_inspection": db.count_uninspected(),
     }
 
 
@@ -428,7 +421,8 @@ def restore_ai_state():
     db.fail_unfinished_ai_proposals()
     b = state["batch"]
     r = db.latest_ai_proposal(b["batch_id"]) if b else None
-    if r is None or r["status"] in ("대체됨", "미사용"):
+    # 작업자가 특이사항을 보내서 받은 추천만 다시 띄운다
+    if r is None or r["status"] in ("대체됨", "미사용") or r["trigger"] != "작업자 요청":
         return
     p = json.loads(r["response_json"]) if r["response_json"] else None
     if r["status"] != "오류" and p is None:
@@ -548,7 +542,7 @@ def post_setpoint(sp: SetpointIn):
                 a["decision"] = "수정 후 전송"
                 db.update_ai_proposal(a["proposal_id"], status="수정 후 전송", decided_at=now_iso())
                 push_ai()
-            log_decision("AI 제안 수정 후 전송" if from_ai else "수동 수정", result, a)
+            log_decision("AI 추천 수정 후 전송" if from_ai else "수동 수정", result, a)
     return result
 
 
@@ -566,9 +560,35 @@ class AiApproveIn(BaseModel):
     proposal_id: int
 
 
+@app.post("/api/recipe/approve")
+def recipe_approve():
+    """확정 등급의 레시피(추천 조건)를 그대로 장치로 보낸다"""
+    b = state["batch"]
+    if b is None:
+        raise HTTPException(status_code=409, detail=["진행 중인 배치가 없습니다"])
+    if b["final_grade"] is None:
+        raise HTTPException(status_code=409, detail=["배치 관리에서 등급을 먼저 확정하세요"])
+    r = config.load_recipes()["grades"][b["final_grade"]]
+    result = send_setpoint(SetpointIn(
+        batch_id=b["batch_id"], issued_by="operator", target_concentration_pct=r["concentration_pct"],
+        target_temp_c=r["temp_c"], wash_time_min=r["wash_time_min"]))
+    db.insert_decision({
+        "ts": now_iso(), "batch_id": b["batch_id"], "grade": b["final_grade"],
+        "recommended": f"등급 {b['final_grade']} 레시피",
+        "proposed_concentration_pct": r["concentration_pct"], "proposed_temp_c": r["temp_c"],
+        "proposed_wash_time_min": r["wash_time_min"], "decision": "등급 조건 적용",
+        "applied_concentration_pct": result["target_concentration_pct"],
+        "applied_temp_c": result["target_temp_c"], "applied_wash_time_min": result["wash_time_min"],
+    })
+    push({"type": "decision"})
+    return result
+
+
 @app.post("/api/ai/propose")
 def ai_propose(body: AiRequestIn):
-    """작업자가 AI 제안을 (다시) 요청한다. 응답은 WebSocket 'ai' 메시지로 온다"""
+    """작업자가 요청 메모를 적어 AI에게 조건 조정을 묻는다. 응답은 WebSocket 'ai' 메시지로 온다"""
+    if not body.request.strip():
+        raise HTTPException(status_code=400, detail=["요청 내용을 적어 주세요"])
     reason = request_ai("작업자 요청", body.request.strip())
     if reason:
         raise HTTPException(status_code=409, detail=[reason])
@@ -595,7 +615,7 @@ def ai_approve(body: AiApproveIn):
             target_temp_c=p["target_temp_c"], wash_time_min=p["wash_time_min"]))
         a["decision"] = "승인"
         db.update_ai_proposal(a["proposal_id"], status="승인", decided_at=now_iso())
-        log_decision("AI 제안 승인", result, a)
+        log_decision("AI 추천 적용", result, a)
         push_ai()
     return result
 
@@ -711,10 +731,6 @@ def set_grade(batch_id: str, body: GradeIn):
         db.update_batch(batch_id, final_grade=body.grade, graded_at=now_iso())
         set_current_batch(db.get_batch(batch_id))
     log.info("배치 %s 등급 확정: %d", batch_id, body.grade)
-    # 등급 확정 = 카메라 판정이 끝났다는 뜻 → AI에게 세척 조건을 묻는다
-    reason = request_ai("등급 확정")
-    if reason:
-        log.info("AI 제안을 시작하지 못함: %s", reason)
     return state["batch"]
 
 
@@ -783,9 +799,21 @@ HISTORY_COLUMNS = [  # (키, CSV 머리글)
     ("applied_wash_time_min", "적용 세척 시간(분)"), ("setpoint_count", "목표값 적용 횟수"),
     ("avg_concentration_pct", "평균 농도(%)"), ("avg_temp_c", "평균 온도(°C)"),
     ("avg_turbidity_ntu", "평균 탁도(NTU)"), ("max_turbidity_ntu", "최대 탁도(NTU)"),
-    ("pump_on_s", "약품 투입 시간(초)"), ("heater_on_s", "히터 가동 시간(초)"), ("samples", "센서 측정 수"),
-    ("inspected_label", INSPECTED_COL), ("defect_flake_pct", DEFECT_COL),
+    ("pump_on_s", "약품 투입 시간(초)"), ("heater_on_s", "가열장치 가동 시간(초)"), ("samples", "센서 측정 수"),
+    ("inspected_label", INSPECTED_COL), ("defect_flake_pct", DEFECT_COL), ("quality", "품질"),
 ]
+
+# 불량 플레이크 비율(%) → 품질 (이하이면 그 등급)
+QUALITY_LEVELS = [(1.0, "아주 좋음"), (2.0, "좋음"), (4.0, "보통"), (7.0, "나쁨")]
+
+
+def quality_of(defect_pct: float | None) -> str | None:
+    if defect_pct is None:
+        return None
+    for limit, name in QUALITY_LEVELS:
+        if defect_pct <= limit:
+            return name
+    return "아주 나쁨"
 
 
 def history_rows() -> list[dict]:
@@ -794,6 +822,7 @@ def history_rows() -> list[dict]:
         total = r["contaminated_n"] + r["clean_n"]
         r["ratio_pct"] = round(r["contaminated_n"] / total * 100, 1) if total else None
         r["inspected_label"] = "예" if r["inspected"] else "아니오"
+        r["quality"] = quality_of(r["defect_flake_pct"]) if r["inspected"] else None
         rows.append(r)
     return rows
 
@@ -801,6 +830,23 @@ def history_rows() -> list[dict]:
 @app.get("/api/history")
 def get_history():
     return history_rows()
+
+
+class InspectionIn(BaseModel):
+    defect_flake_pct: float | None = Field(default=None, ge=0, le=100)  # None이면 검사 결과 삭제
+
+
+@app.post("/api/batches/{batch_id}/inspection")
+def set_inspection(batch_id: str, body: InspectionIn):
+    """이력 화면에서 배치 하나의 검사 결과(불량 플레이크 비율)를 바로 입력한다"""
+    b = get_batch_or_404(batch_id)
+    if b["status"] != "종료":
+        raise HTTPException(status_code=409, detail=["종료된 배치만 검사 결과를 입력할 수 있습니다"])
+    pct = None if body.defect_flake_pct is None else round(body.defect_flake_pct, 1)
+    db.set_inspections([{"batch_id": batch_id, "inspected": 0 if pct is None else 1, "defect_flake_pct": pct}],
+                       now_iso())
+    push({"type": "history"})
+    return {"ok": True, "defect_flake_pct": pct, "quality": quality_of(pct)}
 
 
 @app.get("/api/history.csv")

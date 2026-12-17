@@ -47,9 +47,9 @@ setInterval(tickClock, 1000);
 
 // ---------------- 그래프 ----------------
 // 화면에 맞춘 그래프 기본값: 픽셀 글꼴, 진회색 글자, 흐린 격자
-Chart.defaults.font.family = "Galmuri11, DotumChe, monospace";
+Chart.defaults.font.family = "Malgun Gothic, sans-serif";
 Chart.defaults.font.size = 12;
-Chart.defaults.color = "#444444";
+Chart.defaults.color = "#555555";
 Chart.defaults.borderColor = "rgba(0, 0, 0, 0.1)";
 
 function makeChart(canvasId, color) {
@@ -60,7 +60,7 @@ function makeChart(canvasId, color) {
       datasets: [
         { label: "측정값", data: [], borderColor: color, backgroundColor: color,
           borderWidth: 2, pointRadius: 0, tension: 0 },
-        { label: "목표", data: [], borderColor: "#000000", backgroundColor: "#000000", borderDash: [4, 4],
+        { label: "목표", data: [], borderColor: "#8a8a8a", backgroundColor: "#8a8a8a", borderDash: [4, 4],
           borderWidth: 1, pointRadius: 0, spanGaps: true },
       ],
     },
@@ -71,17 +71,18 @@ function makeChart(canvasId, color) {
       scales: { x: { ticks: { maxTicksLimit: 4, autoSkip: true, maxRotation: 0 } } },
       plugins: {
         legend: { position: "bottom", labels: { boxWidth: 12, boxHeight: 2 } },
-        tooltip: { backgroundColor: "#0000aa", titleColor: "#ffffff", bodyColor: "#ffffff",
-                   cornerRadius: 0, borderColor: "#ffffff", borderWidth: 1 },
+        tooltip: { backgroundColor: "#3c3c3c", titleColor: "#ffffff", bodyColor: "#ffffff",
+                   cornerRadius: 0, borderWidth: 0 },
       },
     },
   });
 }
 
 const charts = {
-  conc: makeChart("c-conc", "#0000aa"), // 파랑
-  temp: makeChart("c-temp", "#c40000"), // 빨강
-  turb: makeChart("c-turb", "#a85a00"), // 갈색
+  // 정상 데이터는 무채색 (HMI 원칙: 색은 이상 상태에만)
+  conc: makeChart("c-conc", "#333333"),
+  temp: makeChart("c-temp", "#333333"),
+  turb: makeChart("c-turb", "#333333"),
 };
 
 function timeLabel(iso) {
@@ -383,7 +384,7 @@ function renderBatch() {
         const ok = await api("POST", `/api/batches/${b.batch_id}/grade`, { grade: Number($("b-grade").value) }, "batch-error");
         if (ok) $("b-grade").dataset.touched = ""; // 확정 후에는 다시 확정 등급을 따라감
       };
-      confirmButton($("btn-end"), "한 번 더 누르면 종료 (펌프·히터 정지)",
+      confirmButton($("btn-end"), "한 번 더 누르면 종료 (펌프·가열장치 정지)",
         () => api("POST", `/api/batches/${b.batch_id}/end`, null, "batch-error"));
       $("b-grade").dataset.touched = "";
       $("b-grade").onchange = () => ($("b-grade").dataset.touched = "1");
@@ -470,63 +471,94 @@ function renderRecommendation() {
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g,
   (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 
-// 장치가 이 제안 값 그대로 제어 중인지
-function aiAppliedOnDevice(a) {
+// 장치가 이 값 그대로 제어 중인지 (v: 농도·온도·시간)
+function appliedOnDevice(batchId, v) {
   const ap = app.deviceStatus && app.deviceStatus.applied;
-  const p = a.proposal;
-  return !!(ap && p && app.deviceOnline && ap.batch_id === a.batch_id
-    && Number(ap.target_concentration_pct) === p.target_concentration_pct
-    && Number(ap.target_temp_c) === p.target_temp_c && Number(ap.wash_time_min) === p.wash_time_min);
+  return !!(ap && v && app.deviceOnline && ap.batch_id === batchId
+    && Number(ap.target_concentration_pct) === Number(v.target_concentration_pct)
+    && Number(ap.target_temp_c) === Number(v.target_temp_c) && Number(ap.wash_time_min) === Number(v.wash_time_min));
 }
+const aiAppliedOnDevice = (a) => appliedOnDevice(a.batch_id, a.proposal);
+
+// ---------------- 세척 조건 추천 (확정 등급의 레시피) ----------------
+function renderRecipe() {
+  const b = app.batch;
+  const btn = $("btn-recipe-approve");
+  btn.disabled = true;
+  btn.className = "primary";
+  btn.textContent = "적용";
+  if (!b || b.final_grade == null || !app.recipes) {
+    const r = app.recommendation;
+    $("recipe-box").innerHTML = `<p class="hint">${esc((r && r.message) || "진행 중인 배치가 없습니다.")}</p>`;
+    return;
+  }
+  const g = app.recipes.grades[b.final_grade];
+  const v = { target_concentration_pct: g.concentration_pct, target_temp_c: g.temp_c, wash_time_min: g.wash_time_min };
+  $("recipe-box").innerHTML = `
+    <p class="ai-summary">배치 ${esc(b.batch_id)} · 오염 비율 ${b.ratio_pct ?? "-"}% · 등급 ${b.final_grade} (${esc(g.name)})</p>
+    <table class="kv">
+      <tr><th>약품 농도</th><td><b>${g.concentration_pct} %</b></td></tr>
+      <tr><th>온도</th><td><b>${g.temp_c} °C</b></td></tr>
+      <tr><th>세척 시간</th><td><b>${g.wash_time_min} 분</b></td></tr>
+    </table>`;
+  if (appliedOnDevice(b.batch_id, v)) {
+    btn.className = "done";
+    btn.textContent = "✓ 장치에 적용됨";
+    return;
+  }
+  btn.disabled = !!app.recipeApproving;
+  if (app.recipeApproving) btn.textContent = "전송 중…";
+}
+
+$("btn-recipe-approve").onclick = async () => {
+  app.recipeApproving = true;
+  renderRecipe();
+  await api("POST", "/api/recipe/approve", null, "recipe-error");
+  app.recipeApproving = false;
+  renderRecipe();
+};
 
 function renderAi() {
   const a = app.ai;
-  const r = app.recommendation;
   const box = $("ai-box");
   const approve = $("btn-ai-approve");
   const gradeReady = !!(app.batch && app.batch.final_grade != null);
   $("btn-ai-ask").disabled = !gradeReady || !!(a && a.status === "running");
+  $("ai-actions").hidden = true;
   $("btn-ai-edit").disabled = true;
   approve.disabled = true;
   approve.className = "primary";
-  approve.textContent = "승인하여 적용";
+  approve.textContent = "이 값으로 적용";
 
   if (!a) {
-    box.innerHTML = `<p class="hint">${gradeReady ? "AI 제안이 없습니다" : esc((r && r.message) || "진행 중인 배치가 없습니다.")}</p>`;
+    box.innerHTML = "";
     return;
   }
-  const head = `<p class="hint">${esc(a.trigger)}${a.request_text ? ` · 요청: ${esc(a.request_text)}` : ""} · ${fmtTime(a.requested_at)}</p>`;
+  const head = a.request_text ? `<p class="hint">특이사항: ${esc(a.request_text)}</p>` : "";
   if (a.status === "running") {
-    box.innerHTML = head + `<p class="st-wait">AI가 세척 조건을 만드는 중… (보통 10~30초)</p>`;
+    box.innerHTML = head + `<p class="st-wait">추천 값을 만드는 중…</p>`;
     return;
   }
   if (a.status === "error") {
-    box.innerHTML = head + `<p class="st-bad">제안을 받지 못했습니다: ${esc(a.error)}</p>`;
+    box.innerHTML = head + `<p class="st-bad">${esc(a.error)}</p>`;
     return;
   }
   const p = a.proposal;
-  const cur = r && r.target; // 지금 장치에 적용 중인 값 (있으면 옆에 같이 보여 줌)
-  const now = (v, c, unit) => (c == null || c === v ? "" : ` <span class="hint">(지금 ${c}${unit})</span>`);
-  const list = (items, cls = "") => `<ul class="ai-list ${cls}">${items.map((x) => `<li>${esc(x)}</li>`).join("")}</ul>`;
   box.innerHTML = head + `
     <p class="ai-summary">${esc(p.summary)}</p>
     <table class="kv">
-      <tr><th>약품 농도</th><td><b>${p.target_concentration_pct} %</b>${now(p.target_concentration_pct, cur && cur.target_concentration_pct, "%")}</td></tr>
-      <tr><th>온도</th><td><b>${p.target_temp_c} °C</b>${now(p.target_temp_c, cur && cur.target_temp_c, "°C")}</td></tr>
-      <tr><th>세척 시간</th><td><b>${p.wash_time_min} 분</b>${now(p.wash_time_min, cur && cur.wash_time_min, "분")}</td></tr>
-      <tr><th>예상</th><td>${esc(p.expected_effect)}</td></tr>
-      ${p.referenced_batches.length ? `<tr><th>참고한 배치</th><td>${p.referenced_batches.map(esc).join(", ")}</td></tr>` : ""}
+      <tr><th>약품 농도</th><td><b>${p.target_concentration_pct} %</b></td></tr>
+      <tr><th>온도</th><td><b>${p.target_temp_c} °C</b></td></tr>
+      <tr><th>세척 시간</th><td><b>${p.wash_time_min} 분</b></td></tr>
     </table>
-    <div class="ai-sub">근거</div>${list(p.reasons)}
-    ${p.cautions.length ? `<div class="ai-sub">주의</div>${list(p.cautions, "warn")}` : ""}
-    ${p.replace_water ? `<p class="st-bad">세척수 교체 권장</p>` : ""}
-    ${a.limit_errors.length ? `<p class="st-bad">안전 한계 밖이라 승인할 수 없습니다: ${a.limit_errors.map(esc).join(", ")}</p>` : ""}
-    <p class="hint">${esc(a.model)} · ${a.latency_s}초</p>`;
+    ${p.reasons && p.reasons.length ? `<ul class="ai-list">${p.reasons.map((x) => `<li>${esc(x)}</li>`).join("")}</ul>` : ""}
+    ${a.limit_errors.length ? `<p class="st-bad">안전 한계 밖: ${a.limit_errors.map(esc).join(", ")}</p>` : ""}`;
+  $("ai-actions").hidden = false;
 
   if (a.decision) {
     approve.className = "done";
     approve.textContent = aiAppliedOnDevice(a) ? "✓ 장치에 적용됨"
-      : a.decision === "승인" ? "✓ 승인함 · 장치 응답 대기" : "✓ 고쳐서 보냄";
+      : a.decision === "승인" ? "✓ 적용함 · 장치 응답 대기" : "✓ 고쳐서 보냄";
     return;
   }
   if (app.aiApproving) {
@@ -554,11 +586,13 @@ $("btn-ai-edit").onclick = () => {
   fillSliders({ concentration_pct: p.target_concentration_pct, temp_c: p.target_temp_c, wash_time_min: p.wash_time_min });
   app.editingProposalId = a.proposal_id;
   $("s-conc").focus();
-  showToast("AI 제안 값을 수동 조절에 넣었습니다. 고친 뒤 '이 값으로 전송'을 누르세요");
+  showToast("수동 조절에 값을 넣었습니다");
 };
 
 async function askAi() {
-  const ok = await api("POST", "/api/ai/propose", { request: $("ai-request").value.trim() }, "ai-error");
+  const text = $("ai-request").value.trim();
+  if (!text) return;
+  const ok = await api("POST", "/api/ai/propose", { request: text }, "ai-error");
   if (ok) $("ai-request").value = "";
 }
 $("btn-ai-ask").onclick = askAi;
@@ -600,7 +634,7 @@ async function loadBatchHistory() {
   const rows = await (await fetch("/api/history")).json();
   const n = (x, d, unit = "") => (x == null ? "-" : Number(x).toFixed(d) + unit);
   $("history-list").innerHTML = rows.length === 0
-    ? `<tr><td colspan="12">종료된 배치가 없습니다</td></tr>`
+    ? `<tr><td colspan="13">종료된 배치가 없습니다</td></tr>`
     : rows.map((r) => `<tr>
         <td>${r.batch_id}${r.note ? `<div class="hint" style="margin:0">${r.note}</div>` : ""}</td>
         <td>${fmtTime(r.ended_at)}</td>
@@ -613,11 +647,31 @@ async function loadBatchHistory() {
         <td>${n(r.avg_turbidity_ntu, 1)} / ${n(r.max_turbidity_ntu, 1)}</td>
         <td>${fmtDuration(r.pump_on_s)}</td>
         <td>${fmtDuration(r.heater_on_s)}</td>
-        <td>${r.inspected ? `<b>${r.defect_flake_pct}%</b>` : `<span class="hint">미검사</span>`}</td>
+        <td>${r.inspected && app.editingInspection !== r.batch_id
+          ? `<b>${r.defect_flake_pct}%</b> <button class="link" data-insp-edit="${r.batch_id}">수정</button>`
+          : `<span class="insp-input"><input type="number" min="0" max="100" step="0.1" data-insp="${r.batch_id}"
+              value="${r.defect_flake_pct ?? ""}" placeholder="불량률"> % <button data-insp-save="${r.batch_id}">저장</button></span>`}</td>
+        <td>${r.quality ?? "-"}</td>
         <td>${r.samples == null ? `<button data-sum="${r.batch_id}">요약 계산</button>` : ""}</td>
       </tr>`).join("");
   $("history-list").querySelectorAll("[data-sum]").forEach((b) =>
     (b.onclick = async () => { await api("POST", `/api/batches/${b.dataset.sum}/summary`); loadBatchHistory(); }));
+  // 검사 결과(불량 플레이크 비율) 바로 입력
+  $("history-list").querySelectorAll("[data-insp-edit]").forEach((b) =>
+    (b.onclick = () => { app.editingInspection = b.dataset.inspEdit; loadBatchHistory(); }));
+  const saveInspection = async (batchId) => {
+    const input = $("history-list").querySelector(`[data-insp="${batchId}"]`);
+    if (input.value.trim() === "") return;
+    const ok = await api("POST", `/api/batches/${batchId}/inspection`,
+      { defect_flake_pct: Number(input.value) }, "inspect-error");
+    if (ok) {
+      app.editingInspection = null;
+      loadBatchHistory();
+    }
+  };
+  $("history-list").querySelectorAll("[data-insp-save]").forEach((b) => (b.onclick = () => saveInspection(b.dataset.inspSave)));
+  $("history-list").querySelectorAll("[data-insp]").forEach((i) =>
+    i.addEventListener("keydown", (e) => { if (e.key === "Enter") saveInspection(i.dataset.insp); }));
 }
 
 // 샘플링 검사 결과: 내보낸 CSV의 '검사 여부'·'불량 플레이크 비율(%)' 열을 채워서 올린다
@@ -709,32 +763,11 @@ function renderSpeed() {
 
 $("btn-speed").onclick = () => api("POST", "/api/device/speed", { speed: currentSpeed() > 1 ? 1 : 10 });
 
-function renderTankSensors() {
-  const body = $("tank-sensor-rows");
-  body.replaceChildren();
-  for (const source of ["real", "mock"]) {
-    for (const tank of ["A"]) {
-      const reading = app.tankReadings[source + ":" + tank];
-      const row = body.insertRow();
-      const values = [
-        tank,
-        source === "real" ? "실측" : "가상",
-        reading?.temp_c?.toFixed(2) ?? "—",
-        reading?.turbidity_pct != null ? `${reading.turbidity_pct.toFixed(1)}% (상대)`
-          : reading?.turbidity_raw != null ? `${reading.turbidity_raw} (ADC)` : "—",
-        reading?.level_pct?.toFixed(1) ?? "—",
-        reading ? new Date(reading.ts).toLocaleString("ko-KR") : "수신 대기",
-      ];
-      for (const value of values) row.insertCell().textContent = value;
-    }
-  }
-}
-
 function renderAll() {
-  renderTankSensors();
   renderSensor();
   renderSpeed();
   renderRecommendation();
+  renderRecipe();
   renderAi();
   renderDevice();
   renderAlerts();
@@ -799,7 +832,7 @@ function connect() {
         const before = app.ai;
         app.ai = msg.data;
         if (msg.data && msg.data.status === "ready" && !(before && before.proposal_id === msg.data.proposal_id && before.status === "ready"))
-          showToast("AI 세척 조건 제안이 도착했습니다");
+          showToast("추천 값이 도착했습니다");
         break;
       }
       case "decision":

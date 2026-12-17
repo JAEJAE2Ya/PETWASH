@@ -218,8 +218,10 @@ def running_batch() -> dict | None:
 
 
 def count_batches_with_prefix(prefix: str) -> int:
+    """그날 배치 중 가장 큰 일련번호 (중간 번호가 지워져도 겹치지 않게 개수 대신 최댓값을 쓴다)"""
     with connect() as conn:
-        return conn.execute("SELECT COUNT(*) FROM batches WHERE batch_id LIKE ?", (prefix + "%",)).fetchone()[0]
+        ids = [r[0] for r in conn.execute("SELECT batch_id FROM batches WHERE batch_id LIKE ?", (prefix + "%",))]
+    return max((int(i[len(prefix):]) for i in ids if i[len(prefix):].isdigit()), default=0)
 
 
 # ---------------- 추천 결정 이력 ----------------

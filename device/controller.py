@@ -111,6 +111,6 @@ class LocalController:
             self.heater_on = False
         if reading["level_pct"] < MIN_LEVEL_PCT:
             self.pump_on = self.heater_on = False
-            self.message = "수위 낮음: 펌프·히터 정지"
+            self.message = "수위 낮음: 펌프·가열장치 정지"
 
         return self.pump_on, self.heater_on

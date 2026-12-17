@@ -2,7 +2,7 @@
 
 입력: 장치가 적용 중인 목표값 + 최근 센서 값 (+ 세척 중 농도 감소 속도, 확정 등급의 기대 감소 속도)
 출력: 점검 항목 목록. 각 항목에는 근거 문장이 붙는다.
-목표값 자체는 AI가 제안하고(ai.py) 작업자가 승인한다. 여기서는 목표값을 정하지 않는다.
+목표값은 확정 등급의 레시피(추천 조건)를 작업자가 승인하거나 직접 정한다. 여기서는 목표값을 정하지 않는다.
 """
 from collections import deque
 
@@ -69,7 +69,7 @@ def recommend(grade: int, recipes: dict, sensor: dict | None, decay: tuple | Non
     items = result["items"]
 
     if target is None:
-        items.append(_item("target", "ok", "장치에 적용된 목표값 없음 (AI 제안 승인 전)",
+        items.append(_item("target", "ok", "장치에 적용된 목표값 없음 (추천 승인 전)",
                            f"현재 농도 {sensor['concentration_pct']:.2f}%, 온도 {sensor['temp_c']:.1f}°C"))
     else:
         # 1) 약품 농도
@@ -90,9 +90,9 @@ def recommend(grade: int, recipes: dict, sensor: dict | None, decay: tuple | Non
         diff = temp - t_temp
         basis = f"현재 온도 {temp:.1f}°C, 목표 {t_temp}°C (허용오차 ±{t_tol}°C)"
         if diff < -t_tol:
-            items.append(_item("temp", "progress", f"장치가 히터 가동 중 (목표까지 {-diff:.1f}°C)", basis))
+            items.append(_item("temp", "progress", f"가열장치 가동 중 (목표까지 {-diff:.1f}°C)", basis))
         elif diff > t_tol:
-            items.append(_item("temp", "progress", f"히터 꺼짐, 식는 중 (목표보다 {diff:.1f}°C 높음)", basis))
+            items.append(_item("temp", "progress", f"가열장치 꺼짐, 식는 중 (목표보다 {diff:.1f}°C 높음)", basis))
         else:
             items.append(_item("temp", "ok", "온도 유지", basis + " → 허용오차 이내"))
 
