@@ -243,13 +243,11 @@ data/             SQLite 파일, 학습용 사진(images/), 업로드 대기 사
 
 ## 8. 라즈베리파이로 옮길 때
 
-`device/sensors.py`의 인터페이스를 실제 하드웨어 클래스로 구현하고, `simulator.py`에서 `SimulatedWashTank`·`SimulatedCamera` 대신 그 클래스를 쓰면 된다. 통신과 로컬 제어 코드는 그대로 쓸 수 있다.
+**현재 수조 A 실측 시연**은 [Pi 센서 실행 안내](pi_sensor/README.md)를 따른다. SEN0189(A0), Grove 초음파(D5), DS18B20(GPIO4)의 실측값을 `petwash/sensor/wash`로 발행한다. 서버에서 InfluxDB에 저장하고 대시보드에서 상대 탁도·초음파 거리·수위·수온을 표시한다.
 
-- `SensorReader.read()`: 전도도 센서 + ADS1115(농도), DS18B20(온도), HX711 로드셀(수위), 탁도 센서
-- `Actuators.set_pump()` / `set_heater()`: GPIO 릴레이
-- `CameraReader.classify()`: Intel RealSense + 분류 모델. 실제 카메라 판정은 별도 프로그램 `device/camera_client.py`가 맡고, 시뮬레이터는 `--real-camera`로 그 판정을 받아 쓴다.
+대시보드의 **수조 A 약품 투입 기록**에서 최대 수위에 해당하는 실측 부피(mL)와 약품 1회분(mL)을 저장한다. 작업자가 실제로 약품을 넣을 때마다 1회씩 기록한다. **추정 약품 농도(% v/v) = 누적 투입 부피 ÷ 현재 용액 부피 × 100**이다. 현재 용액 부피는 최대 수위 부피와 수위 비율을 선형으로 곱해 추정한다. 컵 단면적이 높이에 따라 달라지면 근사 오차가 생긴다. 균일하게 섞였고 약품이 소비되거나 빠져나가지 않았다고 가정하며, 물을 교체한 뒤에는 투입 기록을 초기화한다.
 
-서버나 네트워크가 끊겨도 장치는 마지막 목표값과 안전 한계 안에서 계속 제어한다. 다만 지금은 목표값을 메모리에만 들고 있어서, 장치가 재부팅되면 목표값이 사라진다.
+Pi에서는 `pi_sensor.tank_a_publish`를 실행한다. 메인 PC 한 대에서 MQTT 브로커, FastAPI, InfluxDB를 시작하고 Pi 발행기의 MQTT 주소를 메인 PC의 LAN 주소로 지정한다. 발표 화면은 메인 PC에서 열 수 있다. 팀원 PC에서도 볼 때는 FastAPI의 LAN 리스너와 방화벽을 설정한 뒤 같은 네트워크에서 메인 PC 주소로 접속한다.
 
 ## 9. 알려진 한계
 

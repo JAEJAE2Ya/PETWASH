@@ -1,4 +1,5 @@
 """SQLite 저장소 (배치·샘플링 검사 결과, 목표값 전송 이력, 작업자 결정 이력, 배치 요약, AI 제안, 카메라 병 판정, 학습용 사진 정보)"""
+from contextlib import closing
 import sqlite3
 
 from .config import DATA_DIR
@@ -6,6 +7,13 @@ from .config import DATA_DIR
 DB_PATH = DATA_DIR / "petwash.db"
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS tank_a_dosing (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    full_volume_ml REAL NOT NULL,
+    dose_ml REAL NOT NULL,
+    dose_count INTEGER NOT NULL DEFAULT 0,
+    dosed_ml REAL NOT NULL DEFAULT 0
+);
 CREATE TABLE IF NOT EXISTS setpoints (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     issued_at TEXT NOT NULL,          -- 서버가 보낸 시각 (ISO8601)
@@ -150,13 +158,36 @@ ADDED_COLUMNS = {
 
 def init_db():
     DATA_DIR.mkdir(exist_ok=True)
-    with connect() as conn:
+    with closing(connect()) as conn, conn:
         conn.executescript(SCHEMA)
         for table, columns in ADDED_COLUMNS.items():
             have = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}
             for name, decl in columns:
                 if name not in have:
                     conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
+
+
+def tank_a_dosing():
+    with closing(connect()) as conn:
+        row = conn.execute("SELECT * FROM tank_a_dosing WHERE id = 1").fetchone()
+        return dict(row) if row else None
+
+
+def configure_tank_a_dosing(full_volume_ml: float, dose_ml: float):
+    with closing(connect()) as conn, conn:
+        conn.execute(
+            "INSERT INTO tank_a_dosing (id, full_volume_ml, dose_ml) VALUES (1, ?, ?) "
+            "ON CONFLICT(id) DO UPDATE SET full_volume_ml = excluded.full_volume_ml, "
+            "dose_ml = excluded.dose_ml",
+            (full_volume_ml, dose_ml),
+        )
+
+
+def update_tank_a_dose(reset: bool) -> bool:
+    with closing(connect()) as conn, conn:
+        sql = ("UPDATE tank_a_dosing SET dose_count = 0, dosed_ml = 0 WHERE id = 1" if reset else
+               "UPDATE tank_a_dosing SET dose_count = dose_count + 1, dosed_ml = dosed_ml + dose_ml WHERE id = 1")
+        return conn.execute(sql).rowcount == 1
 
 
 def insert_setpoint(sp: dict) -> int:

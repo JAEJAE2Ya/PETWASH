@@ -235,3 +235,14 @@ table.list tbody tr:hover { background: #e8e8e8; }
 .insp-input { white-space: nowrap; }
 .insp-input input { width: 70px; }
 button.link { padding: 0 6px; font-size: 12px; }
+
+/* 운전 모드 (상위 탭): 시뮬레이션 / 실측 */
+.mode-bar { display: flex; gap: 0; padding: 6px 16px 0; background: #b9b9b9; }
+.mode-bar .mode { border: 1px solid #9a9a9a; border-bottom: 0; background: #d6d6d6; color: var(--strong); padding: 5px 18px; margin-right: 4px; }
+.mode-bar .mode:hover { background: #e2e2e2; }
+.mode-bar .mode.active { background: #cfcfcf; font-weight: 600; border-color: var(--dark); border-top-width: 3px; }
+
+/* 약품 투입 기록 */
+.dosing-row { display: flex; gap: 12px; align-items: flex-end; flex-wrap: wrap; }
+.dosing-row label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--label); }
+.dosing-row input { width: 160px; }

@@ -16,6 +16,8 @@ def validate_tank_reading(payload):
     limits = [(turbidity_key, 0, 4095 if turbidity_key == "turbidity_raw" else 100)]
     if turbidity_key == "turbidity_raw" and "turbidity_pct" in payload:
         limits.append(("turbidity_pct", 0, 100))
+    if "distance_cm" in payload:
+        limits.append(("distance_cm", 2, 350))
     for key, low, high in [("temp_c", -55, 125), ("level_pct", 0, 100)] + limits:
         if key not in payload:
             raise ValueError("Missing " + key)

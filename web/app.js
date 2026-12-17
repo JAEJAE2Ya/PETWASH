@@ -70,7 +70,8 @@ function makeChart(canvasId, color) {
       interaction: { mode: "index", intersect: false },
       scales: { x: { ticks: { maxTicksLimit: 4, autoSkip: true, maxRotation: 0 } } },
       plugins: {
-        legend: { position: "bottom", labels: { boxWidth: 12, boxHeight: 2 } },
+        legend: { position: "bottom", labels: { boxWidth: 12, boxHeight: 2,
+          filter: (item, data) => !data.datasets[item.datasetIndex].hidden } }, // 숨긴 목표선은 범례에서도 뺀다
         tooltip: { backgroundColor: "#3c3c3c", titleColor: "#ffffff", bodyColor: "#ffffff",
                    cornerRadius: 0, borderWidth: 0 },
       },
@@ -84,6 +85,8 @@ const charts = {
   temp: makeChart("c-temp", "#333333"),
   turb: makeChart("c-turb", "#333333"),
 };
+const levelChart = makeChart("c-level", "#333333");
+let tankDosing = null;
 
 function timeLabel(iso) {
   const d = new Date(iso);
@@ -100,11 +103,68 @@ function currentTargets() {
   };
 }
 
+// ---------------- 운전 모드: 시뮬레이션 / 실측 ----------------
+// 시뮬레이션: 장치 시뮬레이터의 값 (농도·온도·탁도·펌프·가열장치)
+// 실측: 라즈베리파이 수조 A 센서 값 (수온·상대 탁도·초음파 수위, 농도는 약품 투입 기록으로 추정)
+let mode = localStorage.getItem("petwash-mode") === "real" ? "real" : "sim";
+let lastRealChartTs = null;
+const isReal = () => mode === "real";
+
+function clearCharts() {
+  for (const c of [...Object.values(charts), levelChart]) {
+    c.data.labels = [];
+    c.data.datasets.forEach((ds) => (ds.data = []));
+    c.update();
+  }
+}
+
+function applyMode() {
+  document.querySelectorAll(".mode").forEach((b) => b.classList.toggle("active", b.dataset.mode === mode));
+  const real = isReal();
+  $("chart-conc-title").textContent = real ? "추정 약품 농도 (% v/v)" : "약품 농도 (%)";
+  $("chart-turb-title").textContent = real ? "상대 탁도 (%)" : "탁도 (NTU)";
+  $("conc-label").textContent = real ? "추정 약품 농도" : "약품 농도";
+  $("turb-label").textContent = real ? "상대 탁도" : "탁도";
+  $("turb-unit").textContent = real ? "%" : "NTU";
+  $("level-chart-box").hidden = !real;
+  $("tank-dosing-panel").hidden = !real;
+  $("card-pump").hidden = real;   // 실측 수조에는 펌프·가열장치가 없다
+  $("card-heater").hidden = real;
+  $("demo-bar").hidden = real;    // 가속은 시뮬레이터 전용
+  for (const c of Object.values(charts)) c.data.datasets[1].hidden = real; // 실측은 목표선 없음
+  for (const id of ["v-conc", "v-temp", "v-turb", "v-level"]) $(id).textContent = "-";
+  $("v-distance").textContent = "";
+  clearCharts();
+  lastRealChartTs = null;
+  if (real) {
+    levelChart.resize();
+    const r = app.tankReadings["real:A"];
+    if (r) addPoint(r);
+  } else if (app.wsOpen) {
+    loadHistory();
+  }
+  if (app.recipes) renderAll();
+}
+
+document.querySelectorAll(".mode").forEach((b) => (b.onclick = () => {
+  if (b.dataset.mode === mode) return;
+  mode = b.dataset.mode;
+  localStorage.setItem("petwash-mode", mode);
+  applyMode();
+}));
+
 function addPoint(d, update = true) {
-  const t = currentTargets();
-  const values = { conc: d.concentration_pct, temp: d.temp_c, turb: d.turbidity_ntu };
-  for (const key of Object.keys(charts)) {
-    const c = charts[key];
+  const real = d.source === "real" && d.tank_id === "A";
+  if (real !== isReal()) return; // 지금 모드의 데이터만 그린다
+  if (real) {
+    if (d.ts === lastRealChartTs) return;
+    lastRealChartTs = d.ts;
+  }
+  const t = real ? {} : currentTargets();
+  const values = real
+    ? { conc: tankDosing?.estimated_pct, temp: d.temp_c, turb: d.turbidity_pct, level: d.level_pct }
+    : { conc: d.concentration_pct, temp: d.temp_c, turb: d.turbidity_ntu };
+  for (const [key, c] of Object.entries(real ? { ...charts, level: levelChart } : charts)) {
     c.data.labels.push(timeLabel(d.ts));
     c.data.datasets[0].data.push(values[key]);
     c.data.datasets[1].data.push(t[key]);
@@ -119,6 +179,7 @@ function addPoint(d, update = true) {
 async function loadHistory() {
   try {
     const rows = await (await fetch("/api/sensor/history?minutes=10")).json();
+    if (isReal()) return;
     for (const c of Object.values(charts)) {
       c.data.labels = [];
       c.data.datasets.forEach((ds) => (ds.data = []));
@@ -137,6 +198,20 @@ function onOff(el, on) {
 }
 
 function renderSensor() {
+  if (isReal()) {
+    const actual = app.tankReadings["real:A"];
+    const current = realTankOnline() ? tankDosing : null;
+    $("tank-dosing-info").textContent = tankDosing
+      ? `투입 ${tankDosing.dose_count}회 · 누적 ${tankDosing.dosed_ml.toFixed(1)} mL · 추정 총부피 ${current?.volume_ml?.toFixed(1) ?? "—"} mL`
+      : "실측한 최대 수위 부피와 약품 1회 투입량을 입력하세요.";
+    if (!actual) return;
+    $("v-temp").textContent = actual.temp_c?.toFixed(2) ?? "—";
+    $("v-turb").textContent = actual.turbidity_pct?.toFixed(1) ?? "—";
+    $("v-level").textContent = actual.level_pct?.toFixed(1) ?? "—";
+    $("v-distance").textContent = actual.distance_cm == null ? "" : `수면 거리 ${actual.distance_cm.toFixed(2)} cm`;
+    $("v-conc").textContent = current?.estimated_pct?.toFixed(2) ?? "—";
+    return;
+  }
   const d = app.sensor;
   if (!d) return;
   $("v-conc").textContent = d.concentration_pct.toFixed(2);
@@ -156,14 +231,19 @@ function realTankOnline() {
 function renderDevice() {
   const s = app.deviceStatus;
   const t = currentTargets();
-  $("t-conc").textContent = t.conc != null ? `목표 ${t.conc}%` : "목표 없음";
-  $("t-temp").textContent = t.temp != null ? `목표 ${t.temp}°C` : "목표 없음";
-  $("t-turb").textContent = t.turb != null ? `교체 기준 ${t.turb} NTU` : "";
+  const real = isReal();
+  $("t-conc").textContent = real ? "" : t.conc != null ? `목표 ${t.conc}%` : "목표 없음";
+  $("t-temp").textContent = real ? "" : t.temp != null ? `목표 ${t.temp}°C` : "목표 없음";
+  $("t-turb").textContent = !real && t.turb != null ? `교체 기준 ${t.turb} NTU` : "";
 
-  if (realTankOnline()) {
-    $("v-device").textContent = "수조 A 연결됨";
-    $("v-device").className = "value on-text";
-  } else if (!app.deviceOnline) {
+  if (real) {
+    const online = realTankOnline();
+    $("v-device").textContent = online ? "수조 A 연결됨" : "연결 끊김";
+    $("v-device").className = "value " + (online ? "on-text" : "off-text");
+    $("v-device-msg").textContent = "";
+    return;
+  }
+  if (!app.deviceOnline) {
     $("v-device").textContent = "연결 끊김";
     $("v-device").className = "value off-text";
   } else if (s) {
@@ -184,20 +264,23 @@ function renderAlerts() {
   const list = [];
   if (!app.wsOpen) list.push(["bad", "서버와 연결이 끊겼습니다. 다시 연결하는 중…"]);
   else {
-    if (!app.deviceOnline && !realTankOnline()) {
-      const message = app.tankReadings["real:A"]
+    if (isReal() && !realTankOnline()) {
+      list.push(["bad", app.tankReadings["real:A"]
         ? "수조 A 연결 끊김 · 최근 15초 동안 실측 데이터가 들어오지 않았습니다"
-        : "장치 연결 끊김 · 최근 장치 상태 신호가 없습니다";
-      list.push(["bad", message]);
+        : "수조 A 실측 데이터를 기다리는 중입니다"]);
+    } else if (!isReal() && !app.deviceOnline) {
+      list.push(["bad", "장치 연결 끊김 · 최근 장치 상태 신호가 없습니다"]);
     }
     if (!app.mqttConnected) list.push(["bad", "서버가 MQTT 브로커에 연결되지 않았습니다"]);
     if (app.influxError) list.push(["warn", "InfluxDB 저장 문제: " + app.influxError]);
     // 추천 중 "주의(alert)" 항목은 대시보드에도 경고로 띄운다 (탁도 초과, 등급 상향 검토 등)
     const r = app.recommendation;
-    if (r && r.available)
-      r.items.filter((i) => i.level === "alert").forEach((i) => list.push(["warn", `${i.action} — ${i.reason}`]));
-    else if (app.sensor && app.recipes && app.sensor.turbidity_ntu > app.recipes.turbidity_limit_ntu)
-      list.push(["warn", `탁도 ${app.sensor.turbidity_ntu.toFixed(1)} NTU: 교체 기준(${app.recipes.turbidity_limit_ntu}) 초과`]);
+    if (!isReal()) {
+      if (r && r.available)
+        r.items.filter((i) => i.level === "alert").forEach((i) => list.push(["warn", `${i.action} — ${i.reason}`]));
+      else if (app.sensor && app.recipes && app.sensor.turbidity_ntu > app.recipes.turbidity_limit_ntu)
+        list.push(["warn", `탁도 ${app.sensor.turbidity_ntu.toFixed(1)} NTU: 교체 기준(${app.recipes.turbidity_limit_ntu}) 초과`]);
+    }
   }
   $("alerts").innerHTML = list.map(([cls, text]) => `<div class="alert ${cls}">${text}</div>`).join("");
 }
@@ -338,6 +421,29 @@ async function api(method, url, body, errEl) {
   }
   return data;
 }
+
+async function changeTankDosing(method, url, body) {
+  for (const id of ["tank-dosing-save", "tank-dosing-add", "tank-dosing-reset"]) $(id).disabled = true;
+  try {
+    const result = await api(method, url, body, "tank-dosing-error");
+    if (result) {
+      tankDosing = result;
+      renderSensor();
+    }
+  } finally {
+    for (const id of ["tank-dosing-save", "tank-dosing-add", "tank-dosing-reset"]) $(id).disabled = false;
+  }
+}
+
+$("tank-dosing-save").onclick = () => changeTankDosing("PUT", "/api/tank-a/dosing", {
+  full_volume_ml: Number($("tank-full-ml").value), dose_ml: Number($("tank-dose-ml").value),
+});
+$("tank-dosing-add").onclick = () => changeTankDosing("POST", "/api/tank-a/dosing/add");
+$("tank-dosing-reset").onclick = () => {
+  if (confirm("물을 교체한 뒤 약품 투입 기록을 초기화할까요?")) {
+    changeTankDosing("POST", "/api/tank-a/dosing/reset");
+  }
+};
 
 const gradeName = (g) => (g == null ? "-" : `${g} (${app.recipes ? app.recipes.grades[g].name : ""})`);
 
@@ -758,7 +864,7 @@ function renderSpeed() {
   const fast = currentSpeed() > 1;
   $("btn-speed").textContent = fast ? "실제 시간으로 되돌리기" : "(테스트) 10배 가속";
   $("btn-speed").classList.toggle("on", fast);
-  $("speed-badge").hidden = !fast;
+  $("speed-badge").hidden = !fast || isReal(); // 가속은 시뮬레이터 전용
 }
 
 $("btn-speed").onclick = () => api("POST", "/api/device/speed", { speed: currentSpeed() > 1 ? 1 : 10 });
@@ -804,6 +910,12 @@ function connect() {
         app.recipes = msg.data.recipes;
         app.sensor = msg.data.sensor;
         app.tankReadings = msg.data.tank_readings ?? {};
+        tankDosing = msg.data.dosing ?? null;
+        if (tankDosing) {
+          $("tank-full-ml").value = tankDosing.full_volume_ml;
+          $("tank-dose-ml").value = tankDosing.dose_ml;
+        }
+        if (app.tankReadings["real:A"]) addPoint(app.tankReadings["real:A"]);
         app.deviceStatus = msg.data.device_status;
         app.deviceOnline = msg.data.device_online;
         app.mqttConnected = msg.data.mqtt_connected;
@@ -857,6 +969,10 @@ function connect() {
         break;
       case "tank_sensor":
         app.tankReadings[msg.data.source + ":" + msg.data.tank_id] = msg.data;
+        if (msg.data.source === "real" && msg.data.tank_id === "A") {
+          tankDosing = msg.dosing ?? null;
+          addPoint(msg.data);
+        }
         break;
       case "device_status":
         app.deviceStatus = msg.data;
@@ -874,9 +990,11 @@ function connect() {
 }
 
 connect();
+applyMode();
 setInterval(() => {
-  if (app.tankReadings["real:A"]) {
+  if (isReal()) {
     renderDevice();
+    renderSensor();
     renderAlerts();
   }
 }, 1000);
