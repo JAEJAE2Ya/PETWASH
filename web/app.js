@@ -274,8 +274,13 @@ function spRows(sp) {
     <tr><th>보낸 시각</th><td>${fmtTime(sp.issued_at)}</td></tr>`;
 }
 
+function deviceWashing() {
+  return !!(app.deviceOnline && app.deviceStatus && app.deviceStatus.state === "세척 중");
+}
+
 function renderControl() {
   setupSliders();
+  $("btn-stopwash").disabled = !deviceWashing();
   const sp = app.lastSetpoint;
   if (!sp) {
     $("last-sp").innerHTML = `<tr><td>아직 보낸 목표값이 없습니다</td></tr>`;
@@ -304,7 +309,7 @@ function confirmButton(btn, confirmText, action) {
   let timer = null;
   btn.onclick = () => {
     if (!timer) {
-      btn.textContent = confirmText;
+      btn.textContent = typeof confirmText === "function" ? confirmText() : confirmText;
       btn.classList.add("confirming");
       timer = setTimeout(reset, 4000);
       return;
@@ -383,7 +388,8 @@ function renderBatch() {
         const ok = await api("POST", `/api/batches/${b.batch_id}/grade`, { grade: Number($("b-grade").value) }, "batch-error");
         if (ok) $("b-grade").dataset.touched = ""; // 확정 후에는 다시 확정 등급을 따라감
       };
-      confirmButton($("btn-end"), "한 번 더 누르면 종료 (펌프·히터 정지)",
+      confirmButton($("btn-end"),
+        () => (deviceWashing() ? "한 번 더 누르면 종료 (세척은 계속됨)" : "한 번 더 누르면 종료"),
         () => api("POST", `/api/batches/${b.batch_id}/end`, null, "batch-error"));
       $("b-grade").dataset.touched = "";
       $("b-grade").onchange = () => ($("b-grade").dataset.touched = "1");
@@ -572,7 +578,7 @@ async function loadDecisions() {
     : rows.map((d) => `<tr>
         <td>${fmtTime(d.ts)}</td><td>${d.batch_id ?? "-"}</td><td>${d.grade ?? "-"}</td>
         <td>${d.recommended ?? "-"}</td><td>${d.decision}</td>
-        <td>${d.decision === "세척수 교체 지시" ? "-" :
+        <td>${["세척수 교체 지시", "세척 정지"].includes(d.decision) ? "-" :
           `${v(d.applied_concentration_pct, "%")} / ${v(d.applied_temp_c, "°C")} / ${v(d.applied_wash_time_min, "분")}`}</td>
       </tr>`).join("");
 }
@@ -588,6 +594,8 @@ function showToast(text, kind = "ok") {
 }
 confirmButton($("btn-water"), "한 번 더 누르면 교체 (농도·온도가 내려감)",
   () => api("POST", "/api/device/replace_water", null, "rec-error"));
+confirmButton($("btn-stopwash"), "한 번 더 누르면 세척 정지 (펌프·히터 꺼짐)",
+  () => api("POST", "/api/device/stop_wash", null, "rec-error"));
 
 // ---------------- 이력 ----------------
 function fmtDuration(s) {

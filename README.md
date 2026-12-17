@@ -137,7 +137,11 @@ Intel RealSense 카메라를 쓰면 `pyrealsense2`도 설치한다.
 4. "점검 항목"은 장치에 적용한 목표값과 센서 값을 비교한다. 등급을 실제보다 낮게 확정하면, 2~3분 뒤 "예상보다 오염이 심함, 세척 조건 상향 검토"가 뜬다.
    약품이 기대보다 빨리 소모되기 때문이다. 이 경고가 뜨면 AI가 자동으로 다시 제안한다.
 5. 탁도가 기준을 넘으면 "세척수 교체 권장"이 뜨고 AI가 다시 제안한다. "세척수 교체 지시"로 새 물로 바꿀 수 있다.
+   세척을 중간에 멈추려면 "세척 정지"를 누른다 (장치가 목표값을 지우고 펌프·히터를 끈다). 배치는 닫히지 않는다.
+   설정한 세척 시간이 끝나면 장치가 스스로 펌프·히터를 끄고 "세척 완료"를 알린다.
 6. **배치 관리**에서 "배치 종료" → **이력**에서 평균 농도·온도, 약품 투입 시간 등 요약 확인 → "CSV 내보내기"(엑셀에서 바로 열림).
+   배치 종료는 생산 기록만 닫고 카메라 판정을 멈춘다. 펌프·히터는 끄지 않으므로, 세척 중에 종료하면 세척은 그대로 이어진다
+   (이력 요약은 종료 시각까지의 값). 다음 배치를 시작해도 앞 배치의 세척은 멈추지 않고, 새 목표값을 승인하면 그 값으로 바뀐다.
 7. 샘플링 검사를 한 배치는 내보낸 CSV의 "검사 여부"에 `예`, "불량 플레이크 비율(%)"에 숫자를 적어 저장한 뒤, **이력**에서 "검사 결과 CSV 올리기"로 올린다 (7장 참고).
 8. **설정**에서 레시피와 임계값을 바꾸고 저장하면 등급 제안과 점검 항목에 바로 반영된다. 레시피는 AI가 참고하는 기준값과 수동 조절의 등급 버튼 값으로 쓰인다.
 
@@ -171,10 +175,10 @@ data/             SQLite 파일, 학습용 사진(images/), 업로드 대기 사
 | `petwash/camera/result` | 장치→서버, 병마다 | batch_id, label(contaminated/clean), confidence. 카메라 판정 프로그램은 bottle_id, clean_score, contaminated_score, frames(찍힌 프레임 수), flips(판정이 바뀐 횟수), minority_pct, confused(헷갈림 이유), model 도 보낸다 |
 | `petwash/control/setpoint` | 서버→장치 | batch_id, target_concentration_pct, target_temp_c, wash_time_min, issued_by, issued_at |
 | `petwash/device/status` | 장치→서버, 5초 (하트비트) | state, message, applied(적용 중 목표값), last_command(마지막 명령 적용/거부), remaining_s |
-| `petwash/control/batch` | 서버→장치 (**추가**) | batch_id, action: start / stop / replace_water |
+| `petwash/control/batch` | 서버→장치 (**추가**) | batch_id, action: start / stop / stop_wash / replace_water |
 | `petwash/control/sim` | 서버→시뮬레이터 (**추가, 시연용**) | speed: 1 또는 10 |
 
-`petwash/control/batch`는 원래 명세에 없던 토픽이다. 장치가 배치 시작(카메라 판정 시작), 종료(펌프·히터 정지), 세척수 교체를 알 수 있도록 추가했다.
+`petwash/control/batch`는 원래 명세에 없던 토픽이다. 장치가 배치 시작(카메라 판정 시작), 배치 종료(카메라 판정 정지, 세척은 계속), 세척 정지(펌프·히터 끔), 세척수 교체를 알 수 있도록 추가했다.
 
 `petwash/control/sim`은 시연용 가속 전용이다. 시뮬레이터만 구독하고 실제 장치는 무시한다.
 시뮬레이터는 센서 값과 상태에 `time_scale`(배속)을 함께 보낸다. 서버는 이 값으로 농도 감소 속도를 "장치 시간 기준 %p/분"으로 환산하므로, 배속과 상관없이 같은 추천이 나온다.
@@ -186,7 +190,7 @@ data/             SQLite 파일, 학습용 사진(images/), 업로드 대기 사
 - **SQLite (`data/petwash.db`)**
   - `batches`: 배치, 판정 집계, 제안·확정 등급, 샘플링 검사 결과(검사 여부, 불량 플레이크 비율, 입력 시각)
   - `setpoints`: 보낸 목표값과 장치 적용/거부 결과
-  - `decisions`: 작업자 결정(AI 제안 승인 / AI 제안 수정 후 전송 / 수동 수정 / 세척수 교체 지시)과 그때의 AI 제안. 예전 기록에는 "추천 승인"도 있다.
+  - `decisions`: 작업자 결정(AI 제안 승인 / AI 제안 수정 후 전송 / 수동 수정 / 세척수 교체 지시 / 세척 정지)과 그때의 AI 제안. 예전 기록에는 "추천 승인"도 있다.
   - `ai_proposals`: AI 제안 기록 (아래 참고)
   - `batch_summaries`: 배치 종료 시 요약. InfluxDB 3 Core는 긴 기간 조회에 제약이 있어서 따로 저장한다.
   - `bottles`: 카메라 판정 프로그램의 병별 판정 (점수, 프레임 수, 판정 바뀜, 헷갈림 이유). 같은 `bottle_id`가 두 번 오면 한 번만 집계한다.

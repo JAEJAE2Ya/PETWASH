@@ -100,13 +100,18 @@ class Simulator:
             log.info("목표값 수신 %s → %s", msg, "적용" if ok else self.ctrl.message)
             self.publish_status()  # 적용 결과를 바로 회신
         elif topic == TOPIC_BATCH:
+            # 배치 시작·종료는 기록(카메라 판정) 단위다. 펌프·히터는 세척 정지(stop_wash)로만 끈다.
             action = msg.get("action")
             if action == "start":
                 self.start_batch(msg["batch_id"])
             elif action == "stop":
-                self.ctrl.stop("배치 종료")
                 self.batch_id = None
-                self.bottles_left = 0
+                self.bottles_left = 0  # 카메라 판정만 멈춘다. 세척 중이면 세척은 계속된다
+                log.info("배치 종료 (세척 상태: %s)", self.ctrl.state)
+                self.publish_status()
+            elif action == "stop_wash":
+                self.ctrl.stop("작업자가 세척 정지")
+                log.info("세척 정지")
                 self.publish_status()
             elif action == "replace_water":
                 self.tank.replace_water()
@@ -134,6 +139,12 @@ class Simulator:
         self.tank.hidden_ratio = self.camera_counts["contaminated"] / sum(self.camera_counts.values())
 
     def start_batch(self, batch_id):
+        # 배치 시작은 세척을 멈추지 않는다. 앞 배치의 세척이 아직 진행 중이면 그대로 두고
+        # (새 목표값이 오면 그때 바뀐다), 이미 끝난 세척의 목표값만 정리한다 (펌프·히터는 이미 꺼져 있음)
+        if self.ctrl.state == "세척 완료":
+            self.ctrl.stop("새 배치: 카메라 판정 중")
+        elif self.ctrl.state == "대기":
+            self.ctrl.message = "새 배치: 카메라 판정 중"
         if self.real_camera:
             # 병 판정은 실제 카메라가 보낸다. 오염 비율은 판정이 들어올 때마다 다시 계산
             self.batch_id = batch_id
@@ -141,7 +152,6 @@ class Simulator:
             self.seen_bottles.clear()
             self.tank.hidden_ratio = 0.0
             self.bottles_left = 0
-            self.ctrl.stop("새 배치: 카메라 판정 중")
             log.info("배치 %s 시작 (실제 카메라 모드: 카메라 판정으로 오염 비율을 정함)", batch_id)
             return
         # 이 배치의 "숨겨진 실제 오염도"를 랜덤으로 정한다 (서버는 카메라 판정으로만 추정)
@@ -150,7 +160,6 @@ class Simulator:
         self.tank.hidden_ratio = ratio
         self.camera.hidden_ratio = ratio
         self.bottles_left = BOTTLES_PER_BATCH
-        self.ctrl.stop("새 배치: 카메라 판정 중")
         log.info("배치 %s 시작, 숨겨진 오염 비율 %.0f%%", batch_id, ratio * 100)
 
     def publish_status(self):

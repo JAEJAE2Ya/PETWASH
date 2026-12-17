@@ -65,7 +65,8 @@ class LocalController:
         return True
 
     def stop(self, reason: str):
-        """배치 종료 등으로 세척을 멈춘다"""
+        """세척을 멈춘다 (작업자의 세척 정지 명령, 끝난 세척 정리). 목표값이 없으면 펌프·히터가 꺼진다.
+        배치 시작·종료는 기록 단위라 이 함수를 부르지 않는다."""
         self.setpoint = None
         self.wash_started = None
         self.state = "대기"

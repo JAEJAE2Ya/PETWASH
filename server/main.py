@@ -214,7 +214,8 @@ def count_camera_result(msg: dict):
 def track_decay(sensor: dict):
     """장치가 현재 배치를 세척 중일 때만 농도 감소 속도 계산용 데이터를 모은다"""
     b, st = state["batch"], state["device_status"]
-    if b and st and st.get("state") == "세척 중" and st.get("batch_id") == b["batch_id"]:
+    ap = (st or {}).get("applied") or {}
+    if b and st and st.get("state") == "세척 중" and ap.get("batch_id") == b["batch_id"]:
         decay_tracker.add(b["batch_id"], device_clock, sensor["concentration_pct"], sensor["pump_on"])
 
 
@@ -227,7 +228,7 @@ def compute_recommendation() -> dict:
         hint = f" (시스템 제안 등급: {b['suggested_grade']})" if b["suggested_grade"] is not None else ""
         return {"available": False, "message": "배치 관리 화면에서 등급을 확정하면 AI가 세척 조건을 제안합니다." + hint}
     st = state["device_status"] or {}
-    if st.get("state") == "세척 완료" and st.get("batch_id") == b["batch_id"]:
+    if st.get("state") == "세척 완료" and (st.get("applied") or {}).get("batch_id") == b["batch_id"]:
         return {"available": False, "message": "설정한 세척 시간이 끝났습니다. 배치 관리에서 배치를 종료하세요."}
     recipes = config.load_recipes()
     ap = st.get("applied") or {}
@@ -245,9 +246,10 @@ def update_recommendation():
     check_ai_alerts(state["recommendation"])
 
 
-def log_decision(decision: str, applied: dict | None, ai_state: dict | None = None):
-    """작업자 결정을 SQLite에 기록. ai_state: 그때 화면에 있던 AI 제안 (없으면 None)"""
-    b = state["batch"]
+def log_decision(decision: str, applied: dict | None, ai_state: dict | None = None, batch: dict | None = None):
+    """작업자 결정을 SQLite에 기록. ai_state: 그때 화면에 있던 AI 제안 (없으면 None)
+    batch: 결정 대상 배치 (없으면 진행 중 배치)"""
+    b = batch or state["batch"]
     p = (ai_state or {}).get("proposal") or {}
     db.insert_decision({
         "ts": now_iso(),
@@ -638,6 +640,26 @@ def replace_water():
     return {"ok": True}
 
 
+@app.post("/api/device/stop_wash")
+def stop_wash():
+    """세척 정지: 장치가 목표값을 지우고 펌프·히터를 끈다.
+    배치(생산 기록)와는 따로 움직인다. 배치를 종료해도 세척은 멈추지 않고, 세척을 멈춰도 배치는 열려 있다."""
+    require_mqtt()
+    st = state["device_status"] or {}
+    if not state["device_online"]:
+        raise HTTPException(status_code=409, detail=["장치 연결이 끊겨 있습니다"])
+    if st.get("state") != "세척 중":
+        raise HTTPException(status_code=409, detail=["장치가 세척 중이 아닙니다"])
+    wash_batch = (st.get("applied") or {}).get("batch_id")
+    mqtt_bridge.publish(config.TOPIC_BATCH, {"batch_id": wash_batch, "action": "stop_wash", "ts": now_iso()})
+    cur = state["batch"]
+    same = cur is not None and cur["batch_id"] == wash_batch
+    log_decision("세척 정지", None, state["ai"] if same else None,
+                 batch=cur if same or not wash_batch else db.get_batch(wash_batch))
+    log.info("세척 정지 지시: %s", wash_batch)
+    return {"ok": True}
+
+
 @app.get("/api/decisions")
 def get_decisions(limit: int = 10, batch_id: str | None = None):
     return db.recent_decisions(limit, batch_id)
@@ -731,7 +753,8 @@ def end_batch(batch_id: str):
             state["ai"] = None
             ai_alerts_seen.pop(batch_id, None)
             push_ai()
-    # 장치에 배치 종료 알림 → 펌프·히터 정지 (MQTT가 끊겨 있으면 알림만 생략)
+    # 장치에 배치 종료 알림 → 카메라 판정만 멈춘다 (MQTT가 끊겨 있으면 알림만 생략).
+    # 세척(펌프·히터)은 멈추지 않는다. 세척을 멈추려면 세척 정지(/api/device/stop_wash)를 쓴다.
     if mqtt_bridge.connected:
         mqtt_bridge.publish(config.TOPIC_BATCH, {"batch_id": batch_id, "action": "stop", "ts": now_iso()})
     log.info("배치 종료: %s", batch_id)

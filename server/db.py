@@ -46,7 +46,7 @@ CREATE TABLE IF NOT EXISTS decisions (    -- 작업자 결정 이력
     proposed_concentration_pct REAL,  -- 당시 AI 제안 값 (예전 기록은 등급 레시피 값)
     proposed_temp_c REAL,
     proposed_wash_time_min REAL,
-    decision TEXT NOT NULL,           -- AI 제안 승인 / AI 제안 수정 후 전송 / 수동 수정 / 세척수 교체 지시 (예전: 추천 승인)
+    decision TEXT NOT NULL,           -- AI 제안 승인 / AI 제안 수정 후 전송 / 수동 수정 / 세척수 교체 지시 / 세척 정지 (예전: 추천 승인)
     applied_concentration_pct REAL,   -- 실제로 보낸 목표값
     applied_temp_c REAL,
     applied_wash_time_min REAL

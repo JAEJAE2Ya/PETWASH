@@ -21,7 +21,7 @@ TOPIC_SENSOR = "petwash/sensor/wash"
 TOPIC_CAMERA = "petwash/camera/result"
 TOPIC_SETPOINT = "petwash/control/setpoint"
 TOPIC_STATUS = "petwash/device/status"
-TOPIC_BATCH = "petwash/control/batch"  # 서버→장치: 배치 시작/종료 알림 (추가 토픽)
+TOPIC_BATCH = "petwash/control/batch"  # 서버→장치: 배치 시작/종료, 세척 정지(stop_wash), 세척수 교체 (추가 토픽)
 TOPIC_SIM = "petwash/control/sim"      # 서버→시뮬레이터: 시연용 배속 (추가 토픽, 실제 장치는 무시)
 
 MAX_IMAGE_BYTES = 10 * 1024 * 1024  # 카메라 사진 1장 최대 크기 (1920x1080 JPEG는 보통 0.3~0.6MB)
