@@ -56,14 +56,17 @@ def main():
             except (OSError, RuntimeError, SensorError) as exc:
                 print("Temperature measurement failed: {}".format(exc), flush=True)
             level = None
+            distance = None
             if limits != (None, None):
                 try:
-                    level = level_percent(sensors.distance("A"), *limits)
+                    distance = sensors.distance("A")
+                    level = level_percent(distance, *limits)
                 except (OSError, RuntimeError, SensorError) as exc:
                     print("D5 measurement failed: {}".format(exc), flush=True)
             payload = json.dumps({
                 "tank_id": "A", "source": "real", "temp_c": temperature,
                 "turbidity_pct": turbidity, "level_pct": level,
+                "distance_cm": round(distance, 2) if distance is not None else None,
                 "ts": datetime.now(timezone.utc).isoformat(),
             }, allow_nan=False)
             try:
